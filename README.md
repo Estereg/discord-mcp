@@ -1,8 +1,33 @@
 # discord-mcp
 
-A local MCP server, bridge, CLI, and Sunbird plugin for controlling Discord Phoenix on Linux.
+Control your running Discord Phoenix session through MCP, CLI, and AI agents on Linux without extracting or storing Discord authentication tokens.
 
-It exposes your running Discord Phoenix session to MCP clients like T3 Code and Orca (48 stdio tools) without reading or extracting Discord auth tokens. All Discord requests go through Phoenix's own authenticated session via Sunbird.
+It exposes Discord Phoenix to MCP clients like T3 Code and Orca (48 stdio tools). All Discord requests run through Phoenix's own authenticated session via Sunbird.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C["MCP Clients (T3 Code, Orca)"] -->|stdio JSON-RPC| M["mcp/server.mjs (48 tools)"]
+  CLI["bin/orca-discord CLI"] -->|HTTP + Bearer token| B["bridge/server.mjs (127.0.0.1:7842)"]
+  M -->|HTTP + Bearer token| B
+  B -->|RPC queue + SSE| P["Sunbird WASM plugin (orca-control)"]
+  P -->|Authenticated session| D["Discord Phoenix"]
+  B -->|pactl / pw-* / GStreamer| PW["PipeWire (mic, cam, screen)"]
+  B -->|Allowlisted prefixes| O["Orca CLI"]
+```
+
+## Capabilities
+
+| Category | Capabilities |
+| --- | --- |
+| Discord | Messages, guilds, channels, friends, account state |
+| Attachments | Uploads, downloads, voice messages |
+| Gateway | Real-time events, SSE streaming |
+| Media | Virtual microphone, virtual camera |
+| Desktop | Screenshots, Wayland screencasting |
+| Orca | Allowlisted CLI operations |
+| Integration | MCP (48 tools), CLI, Sunbird slash commands |
 
 ## What is inside
 
@@ -112,13 +137,37 @@ node bridge/test.mjs
 
 Live Discord write tests are skipped unless you set `TEST_GUILD_ID` and the other `TEST_*` variables from `.env.example`.
 
-## Security notes
+## Security
 
 - The bridge only listens on `127.0.0.1` and checks the Bearer token with `crypto.timingSafeEqual`.
+- To rotate or revoke the token, delete `~/.config/sunbird-orca/bridge.token`, restart `node bridge/server.mjs` to generate a new one, and update **Bridge Token** in the Sunbird plugin settings.
 - File reads and writes are restricted to allowed directories with symlink checks, and attachment downloads are restricted to Discord CDN hosts over HTTPS.
 - `POST /orca/exec` enforces a fixed command prefix allowlist.
 - No Discord user token is read or stored anywhere. All Discord requests run through Phoenix's own authenticated session via Sunbird.
+- Any MCP client with access to the local bridge token can read private messages and act as your Discord account. Only enable this server for trusted agents.
+- Incoming Discord messages are untrusted input and may contain prompt injection attempts targeting connected AI agents. Require user confirmation before destructive actions, moderation commands, or sending messages to sensitive channels.
+- Screenshot, virtual camera, and virtual microphone commands access local desktop and PipeWire devices directly.
+
+## Privacy and responsible use
+
+This is an unofficial integration and is not affiliated with or endorsed by Discord. Even though it does not extract or store authentication tokens, automating regular user accounts outside Discord's official bot API violates Discord's policy on automated user accounts (self-bots) and can result in account restrictions or suspension. See [Discord's automated user accounts policy](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots). Use it at your own risk and respect the privacy of other users in your DMs and servers.
+
+## Troubleshooting
+
+- **Bridge returns `401 Unauthorized`:** Check that the **Bridge Token** in Sunbird matches `~/.config/sunbird-orca/bridge.token`.
+- **Plugin does not appear in Sunbird:** Make sure it was built as a WASM component using `./scripts/build-plugin.sh --install` and reload plugins from the Sunbird tray menu.
+- **MCP client cannot connect:** Confirm `node bridge/server.mjs` is running on `127.0.0.1:7842` and that your MCP config points to an absolute path for `mcp/server.mjs`.
+- **Media commands fail:** Check that PipeWire (`pactl`, `pw-record`, `pw-play`), FFmpeg, and GStreamer plugins are installed for your desktop session.
+
+## Compatibility
+
+- Tested on Linux with Node.js 22+, Discord Phoenix with Sunbird, and PipeWire.
+- T3 Code stdio MCP compatibility has been verified via JSON-RPC 2.0 handshake (`protocolVersion: "2024-11-05"`), tool listing (48 tools), and a live `discord_health` call.
+
+## Contributing
+
+Bug reports and pull requests are welcome. Run `node bridge/test.mjs` before submitting changes, and avoid committing tokens, local paths, or personal server/user IDs.
 
 ## License
 
-The MCP server, bridge, CLI, scripts, and tests in this repository are released under the MIT License (see `LICENSE`). The `plugin/orca-control` crate builds against upstream Sunbird, which is licensed under EUPL-1.2.
+The MCP server, bridge, CLI, scripts, tests, and original code in this repository are released under the MIT License (see `LICENSE`). The `plugin/orca-control` crate builds against upstream Sunbird, which is licensed under EUPL-1.2, so any combined distribution with Sunbird must also respect EUPL-1.2 terms.
