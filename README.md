@@ -1,15 +1,15 @@
-# sunbird-orca
+# discord-mcp
 
-A local bridge, CLI, MCP server, and Sunbird plugin that connect Discord Phoenix to Orca AI agents on Linux.
+A local MCP server, bridge, CLI, and Sunbird plugin for controlling Discord Phoenix on Linux.
 
-It lets you talk to Orca agents from Discord slash commands, and lets Orca (or any MCP client like T3 Code) read and act on your running Discord Phoenix session without touching or extracting Discord auth tokens.
+It exposes your running Discord Phoenix session to MCP clients like T3 Code and Orca (48 stdio tools) without reading or extracting Discord auth tokens. All Discord requests go through Phoenix's own authenticated session via Sunbird.
 
 ## What is inside
 
+- `mcp/server.mjs` Zero-dependency stdio MCP server (protocol `2024-11-05`) with 48 tools for Discord, PipeWire media, and Orca bridge calls.
+- `bridge/` Zero-dependency Node.js HTTP server bound to `127.0.0.1:7842` with a local Bearer token. Handles Discord RPC queueing, file uploads, voice messages, SSE event streaming, PipeWire virtual mic and camera control, and allowlisted Orca CLI calls.
 - `plugin/orca-control/` Rust WASM plugin for Sunbird. Adds `/orca` slash commands, right-click context menus, Gateway event forwarding, SQLite cache reads, and native client RPCs.
-- `bridge/` Zero-dependency Node.js HTTP server bound to `127.0.0.1:7842` with a local Bearer token. Handles Discord RPC queueing, file uploads, voice messages, SSE event streaming, PipeWire virtual mic/camera control, and allowlisted Orca CLI calls.
-- `bin/orca-discord` Command-line tool covering Discord, PipeWire media, and Orca bridge commands, with JSON output, `--help`, and bash/zsh completions.
-- `mcp/server.mjs` Zero-dependency stdio MCP server exposing 48 tools for Orca, T3 Code, or other MCP clients.
+- `bin/orca-discord` Command-line tool covering the same Discord, PipeWire media, and Orca bridge commands, with JSON output, `--help`, and bash/zsh completions.
 - `scripts/screencast-portal.py` Optional Wayland `xdg-desktop-portal` ScreenCast relay into the PipeWire virtual camera.
 - `skills/orca-discord/SKILL.md` Agent skill guide describing the CLI and MCP surface.
 - `tests/` Automated security, bridge, media, CLI, MCP, and optional live Discord tests.
@@ -18,19 +18,25 @@ It lets you talk to Orca agents from Discord slash commands, and lets Orca (or a
 
 - Linux with Node.js 22+
 - Discord Phoenix with Sunbird installed
-- Orca CLI (`orca`) if you want the agent management endpoints
-- Optional for media commands: PipeWire (`pactl`, `pw-record`, `pw-play`), FFmpeg, GStreamer (`pipewiresink`/`pipewiresrc`), and `spectacle` on KDE Wayland
+- Optional: Orca CLI (`orca`) for the Orca management endpoints
+- Optional for media commands: PipeWire (`pactl`, `pw-record`, `pw-play`), FFmpeg, GStreamer (`pipewiresink` and `pipewiresrc`), and `spectacle` on KDE Wayland
 
 ## Setup
 
-1. Clone this repository.
-2. Start the bridge:
+1. Clone this repository:
+
+```sh
+git clone https://github.com/Estereg/discord-mcp.git
+cd discord-mcp
+```
+
+2. Start the local bridge:
 
 ```sh
 node bridge/server.mjs
 ```
 
-On first run it generates a random 32-byte Bearer token at `~/.config/sunbird-orca/bridge.token` with mode `0600`. You can also copy `.env.example` to `.env` if you want to override ports or paths.
+On first run it generates a random 32-byte Bearer token at `~/.config/sunbird-orca/bridge.token` with mode `0600`. Copy `.env.example` to `.env` if you want to override ports or paths.
 
 3. Build and install the Sunbird plugin from a Sunbird checkout:
 
@@ -38,7 +44,7 @@ On first run it generates a random 32-byte Bearer token at `~/.config/sunbird-or
 SUNBIRD_REPO=/path/to/sunbird ./scripts/build-plugin.sh --install
 ```
 
-4. Reload plugins in Discord Phoenix from the Sunbird tray menu, then open **Settings -> Sunbird -> Plugins -> orca-control** and paste the contents of `~/.config/sunbird-orca/bridge.token` into **Bridge Token**.
+4. Reload plugins in Discord Phoenix from the Sunbird tray menu. Then open **Settings -> Sunbird -> Plugins -> orca-control** and paste the contents of `~/.config/sunbird-orca/bridge.token` into **Bridge Token**.
 
 5. Optional: put the CLI on your `PATH`:
 
@@ -46,6 +52,23 @@ SUNBIRD_REPO=/path/to/sunbird ./scripts/build-plugin.sh --install
 chmod +x bin/orca-discord
 ln -sf "$(pwd)/bin/orca-discord" ~/.local/bin/orca-discord
 ```
+
+## T3 Code integration
+
+T3 Code loads shared stdio MCP servers from `mcpServers` in `~/.t3/userdata/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "discord-mcp": {
+      "command": "/usr/bin/node",
+      "args": ["/absolute/path/to/discord-mcp/mcp/server.mjs"]
+    }
+  }
+}
+```
+
+Restart T3 Code after editing the file. The server uses standard MCP JSON-RPC 2.0 over stdio (`initialize`, `tools/list`, `tools/call`) with `protocolVersion: "2024-11-05"`.
 
 ## Usage
 
@@ -87,22 +110,7 @@ Run tests:
 node bridge/test.mjs
 ```
 
-Live Discord write tests are skipped unless you set `TEST_GUILD_ID` (and the other `TEST_*` variables from `.env.example`).
-
-## MCP setup
-
-Add the stdio server to your MCP client config (for example `~/.t3/userdata/settings.json` for T3 Code):
-
-```json
-{
-  "mcpServers": {
-    "sunbird-orca-discord": {
-      "command": "node",
-      "args": ["/absolute/path/to/sunbird-orca/mcp/server.mjs"]
-    }
-  }
-}
-```
+Live Discord write tests are skipped unless you set `TEST_GUILD_ID` and the other `TEST_*` variables from `.env.example`.
 
 ## Security notes
 
@@ -113,4 +121,4 @@ Add the stdio server to your MCP client config (for example `~/.t3/userdata/sett
 
 ## License
 
-The bridge, CLI, MCP server, scripts, and tests in this repository are released under the MIT License (see `LICENSE`). The `plugin/orca-control` crate builds against upstream Sunbird, which is licensed under EUPL-1.2.
+The MCP server, bridge, CLI, scripts, and tests in this repository are released under the MIT License (see `LICENSE`). The `plugin/orca-control` crate builds against upstream Sunbird, which is licensed under EUPL-1.2.
