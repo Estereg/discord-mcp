@@ -1,0 +1,599 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const BASE = (process.env.SUNBIRD_ORCA_BRIDGE || "http://127.0.0.1:7842").replace(/\/$/, "");
+const TOKEN_FILE = path.join(os.homedir(), ".config/sunbird-orca/bridge.token");
+
+function getToken() {
+  return process.env.ORCA_BRIDGE_TOKEN || fs.readFileSync(TOKEN_FILE, "utf8").trim();
+}
+
+function parseFlags(argv) {
+  const flags = {};
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--") {
+      pos.push(...argv.slice(i + 1));
+      break;
+    }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      if (eq !== -1) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith("--") && !["json", "raw", "help", "silent", "follow", "with-audio", "no-loop", "sticky", "full", "keep", "archived", "window", "super", "multi"].includes(key)) {
+          flags[key] = next;
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (a === "-h") {
+      flags.help = true;
+    } else {
+      pos.push(a);
+    }
+  }
+  return { flags, pos };
+}
+
+async function api(method, endpoint, body = null, { auth = true, timeoutMs = Number(flags?.timeout || 25000), retries = flags?.retries !== undefined ? Number(flags.retries) : (method === "GET" ? 1 : 0) } = {}) {
+  const headers = {};
+  if (auth) headers.Authorization = `Bearer ${getToken()}`;
+  if (body !== null) headers["Content-Type"] = "application/json";
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${BASE}${endpoint}`, {
+        method,
+        headers,
+        body: body !== null ? JSON.stringify(body) : undefined,
+        signal: ctrl.signal,
+      });
+      const text = await res.text();
+      let data;
+      try { data = JSON.parse(text); } catch { data = { ok: false, raw: text }; }
+      if ((res.status >= 500 || res.status === 429) && attempt < retries) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        continue;
+      }
+      if (!res.ok || data.ok === false) {
+        console.error(JSON.stringify({ ok: false, status: res.status, ...data }, null, 2));
+        process.exit(1);
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        continue;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  console.error(JSON.stringify({ ok: false, error: lastErr?.message || "Request failed" }, null, 2));
+  process.exit(1);
+}
+
+function unwrap(resp) {
+  const r = resp.result;
+  if (!r) return resp;
+  if (typeof r.body === "string") {
+    try { return JSON.parse(r.body); } catch { return r.body; }
+  }
+  return r;
+}
+
+function print(val) {
+  console.log(typeof val === "string" ? val : JSON.stringify(val, null, 2));
+}
+
+function formatMsgLine(m) {
+  const parts = [];
+  if (m.referenced_message) parts.push(`[reply to ${m.referenced_message.author}: "${m.referenced_message.content.slice(0, 40)}"]`);
+  if (m.content) parts.push(m.content);
+  for (const s of m.stickers || []) parts.push(`[sticker: ${s.name}]`);
+  for (const a of m.attachments || []) {
+    if (a.duration_secs) parts.push(`[voice-msg: ${a.duration_secs}s ${a.filename}]`);
+    else parts.push(`[attachment: ${a.filename} (${a.content_type || "?"}) ${a.url}]`);
+  }
+  for (const e of m.embeds || []) parts.push(`[embed(${e.type}): ${e.url || e.title || e.description || ""}]`);
+  if (m.poll) parts.push(`[poll: "${m.poll.question}" (${m.poll.answers.map((x) => x.text).join(" | ")})]`);
+  if ((m.message_snapshots || []).length) parts.push(`[forwarded x${m.message_snapshots.length}]`);
+  const reacts = (m.reactions || []).map((r) => `${r.emoji}×${r.count}`).join(" ");
+  const meta = [m.pinned ? "📌" : "", m.edited_timestamp ? "(edited)" : "", reacts].filter(Boolean).join(" ");
+  return `[${m.timestamp}] ${m.id} ${m.author?.username || "?"}: ${parts.join(" ") || "[empty]"}${meta ? `  {${meta}}` : ""}`;
+}
+
+const COMMANDS = [
+  "health", "bridge-schema", "capabilities", "state", "me", "user", "profile", "note", "guilds", "guild", "edit-guild", "my-nick", "dms", "open-dm",
+  "relationships", "online-friends", "gifs", "gif-search", "gif-trending", "connections", "mentions", "subscriptions", "boosts", "oauth2-apps",
+  "channels", "channel", "create-channel", "edit-channel", "delete-channel",
+  "roles", "create-role", "delete-role", "emojis", "stickers", "sticker-packs", "soundboard", "soundboard-play", "bans", "invites", "audit-log", "automod",
+  "scheduled-events", "webhooks", "threads", "create-thread", "forum-post", "join-thread", "leave-thread", "messages", "send", "forward", "dm",
+  "edit", "delete", "bulk-delete", "react", "unreact", "reactions", "pin", "unpin", "pins", "typing", "ack", "ack-bulk", "poll", "upload",
+  "voice-msg", "record-voice-msg", "snap", "download", "search", "members-search", "member", "mute", "mute-server", "deafen", "nick", "timeout", "move-vc",
+  "kick", "role", "voice-states", "voice-status", "voice-regions", "ring", "stop-ringing",
+  "sql", "tables", "find-message", "cache-stats", "cache-users", "cache-drafts", "cache-read-states", "events",
+  "inbox", "outbox", "host-info", "place", "toast", "notify", "copy", "open-url", "composer", "mark-read",
+  "game-activity", "account-switch", "voice-toggle", "themes", "apply-theme", "theme-css", "clear-theme", "fonts", "tweak", "rpc",
+  "audio-devices", "mic", "record", "play", "route-audio", "app-mute", "app-volume", "phoenix-prefs",
+  "video-devices", "portal-camera", "cam", "capture-frame", "screenshot", "screencast",
+  "orca-agents", "orca-models", "orca-sessions", "orca-search", "orca-worktrees", "orca-repos", "orca-projects",
+  "orca-terminals", "orca-runs", "orca-tasks", "orca-automations", "orca-hosts", "orca-envs", "orca-schema", "orca-exec",
+  "completion", "help",
+];
+
+function reqArg(list, idx, label, usage) {
+  const v = list[idx];
+  if (v === undefined || String(v).trim() === "") {
+    console.error(`Error: missing required argument <${label}>. Usage: orca-discord ${usage}`);
+    process.exit(2);
+  }
+  return String(v);
+}
+
+function reqId(list, idx, label, usage) {
+  const v = reqArg(list, idx, label, usage);
+  if (!/^\d{15,22}$/.test(v)) {
+    console.error(`Error: <${label}> must be a Discord snowflake ID (got "${v}"). Usage: orca-discord ${usage}`);
+    process.exit(2);
+  }
+  return v;
+}
+
+function showHelp() {
+  console.log(`orca-discord v1.0.0 — Discord Phoenix + Sunbird + PipeWire + Orca CLI
+
+Usage: orca-discord <command> [args...] [--json] [--help]
+
+Core & Account:
+  health | capabilities | state | me | user <uid> | profile <uid> [gid]
+  note <uid> <text> | relationships | online-friends | gifs | connections
+
+Servers & Channels:
+  guilds | guild <gid> | dms | open-dm <uid>
+  channels <gid> | channel <cid> | create-channel <gid> <name> [--type 0]
+  delete-channel <cid> | roles <gid> | emojis <gid> | stickers <gid>
+  soundboard [gid] | bans <gid> | invites <gid> | audit-log <gid> | automod <gid>
+  scheduled-events <gid> | webhooks <gid> | threads <gid>
+  create-thread <cid> <name> [--from <mid>] | join-thread <tid> | leave-thread <tid>
+
+Messages, Polls & Files:
+  messages <cid> [limit] [--before <id>] | send <cid> <text...> [--reply <mid>] [--silent]
+  dm <username|uid> <text...> | edit <cid> <mid> <text...> | delete <cid> <mid>
+  react <cid> <mid> <emoji> [--super] | unreact <cid> <mid> <emoji> | reactions <cid> <mid> <emoji>
+  pin <cid> <mid> | unpin <cid> <mid> | pins <cid> | typing <cid> | ack <cid> <mid>
+  poll <cid> <question> <opt1> <opt2> [opt3...] [--hours 24]
+  upload <cid> <file> [caption...] [--desc <alt>]
+  voice-msg <cid> <audio_file>
+  snap <cid> [caption...] [--mode fullscreen|activewindow]
+  download <discord_cdn_url>
+
+Search, Moderation & Voice:
+  search <gid> <query...> [--author <uid>] [--channel <cid>] | members-search <gid> <query>
+  member <gid> <uid> | mute <gid> <uid> [true|false] | deafen <gid> <uid> [true|false]
+  nick <gid> <uid> <nick...> | timeout <gid> <uid> <seconds|off> | move-vc <gid> <uid> <cid|null>
+  kick <gid> <uid> | role <gid> <uid> <rid> [add|remove]
+  voice-states [gid] | voice-status <cid> <status...> | ring <cid> | stop-ringing <cid>
+
+Cache, Events & Native Sunbird UI (v1.0.0+):
+  sql <query...> | tables | find-message <mid>
+  events [limit] [--event NAME] [--follow] | inbox [clear] | outbox <recipient> <text...>
+  host-info | place | toast <text...> | notify <title> <body...> [--sticky]
+  copy <text...> | open-url <url> | composer <text...> | mark-read <gid...>
+  game-activity <true|false> | themes | apply-theme <file> | theme-css <css> | clear-theme | fonts | tweak <name|clear>
+  rpc <METHOD> <PATH> [JSON_BODY]
+
+Multimedia (PipeWire / Wayland):
+  audio-devices | phoenix-prefs | mic <create|stop|status|play|tone> [args...]
+  record [seconds] [--format wav|ogg] [--target <node>] | play <file> [--target <node>]
+  route-audio <input|output> <streamId> <device> | app-mute <streamId> <true|false|toggle> | app-volume <streamId> <0-150>
+  video-devices | portal-camera | cam <start|stop|status> [--mode pattern|text|image|video|screen|window] [--width 1280] [--height 720] [--fps 30] [--file <p>] [--text <t>] [--pattern smpte] [--with-audio]
+  capture-frame [--width 640] [--height 360] | screenshot [fullscreen|activewindow|windowundercursor]
+  screencast <start|stop|status> [--window]
+
+Orca CLI Bridge:
+  orca-agents | orca-models [agent] | orca-sessions | orca-search <q...> | orca-worktrees
+  orca-repos | orca-projects | orca-terminals | orca-runs | orca-tasks | orca-automations
+  orca-hosts | orca-envs | orca-schema [--full] | orca-exec <args...>
+
+Shell:
+  completion <bash|zsh>`);
+}
+
+function showCompletion(shell) {
+  const list = COMMANDS.join(" ");
+  if (shell === "zsh") {
+    console.log(`#compdef orca-discord\n_orca_discord() {\n  local -a cmds\n  cmds=(${COMMANDS.map((c) => `'${c}'`).join(" ")})\n  _describe 'command' cmds\n}\ncompdef _orca_discord orca-discord`);
+  } else {
+    console.log(`_orca_discord() {\n  local cur="\${COMP_WORDS[COMP_CWORD]}"\n  if [ "\$COMP_CWORD" -eq 1 ]; then\n    COMPREPLY=( $(compgen -W "${list}" -- "\$cur") )\n  fi\n}\ncomplete -F _orca_discord orca-discord`);
+  }
+}
+
+async function followEvents(eventFilter) {
+  const qs = eventFilter ? `?event=${encodeURIComponent(eventFilter)}` : "";
+  let stopped = false;
+  let activeCtrl = null;
+  const onStop = () => {
+    stopped = true;
+    try { activeCtrl?.abort(); } catch {}
+    process.exit(0);
+  };
+  process.on("SIGINT", onStop);
+  process.on("SIGTERM", onStop);
+  while (!stopped) {
+    try {
+      activeCtrl = new AbortController();
+      const res = await fetch(`${BASE}/discord/events/stream${qs}`, {
+        headers: { Authorization: `Bearer ${getToken()}` },
+        signal: activeCtrl.signal,
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      const decoder = new TextDecoder();
+      let buf = "";
+      for await (const chunk of res.body) {
+        if (stopped) break;
+        buf += decoder.decode(chunk, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
+          if (dataLine) console.log(dataLine.slice(6));
+        }
+      }
+    } catch (err) {
+      if (stopped) break;
+      console.error(`SSE disconnected (${err.message}), reconnecting in 2s...`);
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+}
+
+const { flags, pos } = parseFlags(process.argv.slice(2));
+const [cmd, ...args] = pos;
+
+if (!cmd || cmd === "help") {
+  showHelp();
+  process.exit(0);
+}
+
+if (flags.help) {
+  if (COMMANDS.includes(cmd)) {
+    console.log(`Usage: orca-discord ${cmd} [args...] [--json] [--timeout <ms>] [--retries <n>]\nRun 'orca-discord help' for full grouped command reference.`);
+    process.exit(0);
+  }
+  console.error(`Unknown command: ${cmd}. Run 'orca-discord help'.`);
+  process.exit(2);
+}
+
+const asJson = Boolean(flags.json || flags.raw);
+
+switch (cmd) {
+  case "completion": showCompletion(args[0] || "bash"); break;
+  case "health": print(await api("GET", "/health", null, { auth: false })); break;
+  case "bridge-schema": print(await api("GET", "/schema")); break;
+  case "capabilities": print(await api("GET", "/discord/capabilities")); break;
+  case "state": print(await api("GET", "/discord/state")); break;
+  case "me": print(unwrap(await api("GET", "/discord/me"))); break;
+  case "user": print(unwrap(await api("GET", `/discord/users/${reqId(args, 0, "user_id", "user <uid>")}`))); break;
+  case "profile": print(unwrap(await api("GET", `/discord/users/${reqId(args, 0, "user_id", "profile <uid> [gid]")}/profile${args[1] ? `?guild_id=${args[1]}` : ""}`))); break;
+  case "note": print(await api("PUT", `/discord/users/@me/notes/${args[0]}`, { note: args.slice(1).join(" ") })); break;
+  case "guilds": {
+    const g = unwrap(await api("GET", "/discord/guilds"));
+    print(asJson ? g : g.map((x) => ({ id: x.id, name: x.name, owner: x.owner })));
+    break;
+  }
+  case "guild": print(unwrap(await api("GET", `/discord/guilds/${args[0]}`))); break;
+  case "dms": {
+    const c = unwrap(await api("GET", "/discord/dms"));
+    print(asJson ? c : c.map((x) => ({ id: x.id, type: x.type, recipients: x.recipients?.map((r) => r.username) })));
+    break;
+  }
+  case "open-dm": print(unwrap(await api("POST", "/discord/dms", { recipient_id: args[0] }))); break;
+  case "relationships": {
+    const r = unwrap(await api("GET", "/discord/relationships"));
+    print(asJson ? r : r.map((x) => ({ id: x.id, type: x.type, username: x.user?.username, global_name: x.user?.global_name, nickname: x.nickname })));
+    break;
+  }
+  case "online-friends": print(unwrap(await api("GET", "/discord/online-friends"))); break;
+  case "gifs": print(unwrap(await api("GET", "/discord/favorite-gifs"))); break;
+  case "connections": print(unwrap(await api("GET", "/discord/connections"))); break;
+  case "channels": {
+    const ch = unwrap(await api("GET", `/discord/guilds/${args[0]}/channels`));
+    print(asJson ? ch : ch.map((x) => ({ id: x.id, type: x.type, name: x.name, parent_id: x.parent_id })));
+    break;
+  }
+  case "channel": print(unwrap(await api("GET", `/discord/channels/${args[0]}`))); break;
+  case "create-channel": print(unwrap(await api("POST", `/discord/guilds/${args[0]}/channels`, { name: args[1], type: Number(flags.type || 0) }))); break;
+  case "delete-channel": print(await api("DELETE", `/discord/channels/${args[0]}`)); break;
+  case "roles": {
+    const rs = unwrap(await api("GET", `/discord/guilds/${args[0]}/roles`));
+    print(asJson ? rs : rs.map((x) => ({ id: x.id, name: x.name, position: x.position })));
+    break;
+  }
+  case "create-role": print(unwrap(await api("POST", `/discord/guilds/${args[0]}/roles`, { name: args.slice(1).join(" ") }))); break;
+  case "delete-role": print(await api("DELETE", `/discord/guilds/${args[0]}/roles/${args[1]}`)); break;
+  case "emojis": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/emojis`))); break;
+  case "stickers": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/stickers`))); break;
+  case "soundboard": print(unwrap(await api("GET", args[0] ? `/discord/guilds/${args[0]}/soundboard-sounds` : "/discord/soundboard-default-sounds"))); break;
+  case "bans": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/bans`))); break;
+  case "invites": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/invites`))); break;
+  case "audit-log": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/audit-log`))); break;
+  case "automod": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/auto-moderation/rules`))); break;
+  case "scheduled-events": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/scheduled-events`))); break;
+  case "webhooks": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/webhooks`))); break;
+  case "threads": {
+    const qs = new URLSearchParams({ archived: flags.archived ? "true" : "false" });
+    print(unwrap(await api("GET", `/discord/channels/${args[0]}/threads/search?${qs}`)));
+    break;
+  }
+  case "create-thread": {
+    const ep = flags.from ? `/discord/channels/${args[0]}/messages/${flags.from}/threads` : `/discord/channels/${args[0]}/threads`;
+    print(unwrap(await api("POST", ep, { name: args.slice(1).join(" "), auto_archive_duration: 1440 })));
+    break;
+  }
+  case "join-thread": print(await api("PUT", `/discord/channels/${args[0]}/thread-members/@me`)); break;
+  case "leave-thread": print(await api("DELETE", `/discord/channels/${args[0]}/thread-members/@me`)); break;
+  case "messages": {
+    const qs = new URLSearchParams({ limit: String(args[1] || 15) });
+    if (flags.before) qs.set("before", flags.before);
+    const data = await api("GET", `/discord/format-messages/${args[0]}?${qs}`);
+    if (asJson) print(data.messages);
+    else for (const m of [...data.messages].reverse()) console.log(formatMsgLine(m));
+    break;
+  }
+  case "send": {
+    const cid = reqId(args, 0, "channel_id", "send <cid> <text...>");
+    reqArg(args, 1, "text", "send <cid> <text...>");
+    print(unwrap(await api("POST", `/discord/channels/${cid}/messages`, {
+      content: args.slice(1).join(" "),
+      ...(flags.reply ? { reply_to: flags.reply } : {}),
+      ...(flags.silent ? { silent: true } : {}),
+    })));
+    break;
+  }
+  case "dm": print(await api("POST", "/discord/outbox", { recipient: args[0], content: args.slice(1).join(" ") })); break;
+  case "edit": print(unwrap(await api("PATCH", `/discord/channels/${args[0]}/messages/${args[1]}`, { content: args.slice(2).join(" ") }))); break;
+  case "delete": print(await api("DELETE", `/discord/channels/${args[0]}/messages/${args[1]}`)); break;
+  case "react": print(await api("PUT", `/discord/channels/${args[0]}/messages/${args[1]}/reactions/${encodeURIComponent(args[2])}${flags.super ? "?type=1" : ""}`)); break;
+  case "unreact": print(await api("DELETE", `/discord/channels/${args[0]}/messages/${args[1]}/reactions/${encodeURIComponent(args[2])}`)); break;
+  case "reactions": print(unwrap(await api("GET", `/discord/channels/${args[0]}/messages/${args[1]}/reactions/${encodeURIComponent(args[2])}`))); break;
+  case "pin": print(await api("PUT", `/discord/channels/${args[0]}/pins/${args[1]}`)); break;
+  case "unpin": print(await api("DELETE", `/discord/channels/${args[0]}/pins/${args[1]}`)); break;
+  case "pins": print(unwrap(await api("GET", `/discord/channels/${args[0]}/pins`))); break;
+  case "typing": print(await api("POST", `/discord/channels/${args[0]}/typing`)); break;
+  case "ack": print(await api("POST", `/discord/channels/${args[0]}/messages/${args[1]}/ack`)); break;
+  case "poll": {
+    const [cid, question, ...opts] = args;
+    print(unwrap(await api("POST", `/discord/channels/${cid}/messages`, {
+      poll: {
+        question: { text: question },
+        answers: opts.map((t, i) => ({ answer_id: i + 1, poll_media: { text: t } })),
+        duration: Number(flags.hours || 24),
+        allow_multiselect: Boolean(flags.multi),
+        layout_type: 1,
+      },
+    })));
+    break;
+  }
+  case "upload": print(await api("POST", `/discord/channels/${args[0]}/upload`, {
+    file: args[1],
+    content: args.slice(2).join(" "),
+    ...(flags.desc ? { description: flags.desc } : {}),
+  })); break;
+  case "voice-msg": print(await api("POST", `/discord/channels/${args[0]}/voice-message`, { file: args[1] })); break;
+  case "snap": {
+    const shot = await api("POST", "/video/screenshot", { mode: flags.mode || "fullscreen" });
+    try {
+      print(await api("POST", `/discord/channels/${args[0]}/upload`, { file: shot.file, content: args.slice(1).join(" ") }));
+    } finally {
+      if (!flags.keep) try { fs.unlinkSync(shot.file); } catch {}
+    }
+    break;
+  }
+  case "forward": print(unwrap(await api("POST", `/discord/channels/${args[0]}/messages`, {
+    forward_from: { channel_id: args[1], message_id: args[2], ...(args[3] ? { guild_id: args[3] } : {}) },
+  }))); break;
+  case "soundboard-play": print(await api("POST", `/discord/channels/${args[0]}/send-soundboard-sound`, {
+    sound_id: args[1],
+    ...(args[2] ? { source_guild_id: args[2] } : {}),
+  })); break;
+  case "edit-channel": {
+    const patch = {};
+    if (flags.name) patch.name = flags.name;
+    if (flags.topic !== undefined) patch.topic = flags.topic;
+    if (flags.slowmode !== undefined) patch.rate_limit_per_user = Number(flags.slowmode);
+    print(unwrap(await api("PATCH", `/discord/channels/${args[0]}`, patch)));
+    break;
+  }
+  case "mute-server": print(unwrap(await api("PATCH", `/discord/users/@me/guilds/${args[0]}/settings`, { muted: args[1] !== "false" }))); break;
+  case "download": print(await api("POST", "/discord/download-attachment", { url: args[0] })); break;
+  case "search": {
+    const qs = new URLSearchParams();
+    if (args.length > 1) qs.set("content", args.slice(1).join(" "));
+    if (flags.author) qs.set("author_id", flags.author);
+    if (flags.channel) qs.set("channel_id", flags.channel);
+    print(unwrap(await api("GET", `/discord/guilds/${args[0]}/search?${qs}`)));
+    break;
+  }
+  case "members-search": print(unwrap(await api("POST", `/discord/guilds/${args[0]}/members-search`, {
+    and_query: { usernames: { or_query: [args[1]] } },
+    limit: Number(flags.limit || 10),
+  }))); break;
+  case "member": print(unwrap(await api("GET", `/discord/guilds/${args[0]}/members/${args[1]}`))); break;
+  case "mute": print(unwrap(await api("PATCH", `/discord/guilds/${args[0]}/members/${args[1]}`, { mute: args[2] !== "false" }))); break;
+  case "deafen": print(unwrap(await api("PATCH", `/discord/guilds/${args[0]}/members/${args[1]}`, { deaf: args[2] !== "false" }))); break;
+  case "nick": print(unwrap(await api("PATCH", `/discord/guilds/${args[0]}/members/${args[1]}`, { nick: args.slice(2).join(" ") || null }))); break;
+  case "timeout": {
+    const val = args[2] === "off" ? null : new Date(Date.now() + Number(args[2] || 60) * 1000).toISOString();
+    print(unwrap(await api("PATCH", `/discord/guilds/${args[0]}/members/${args[1]}`, { communication_disabled_until: val })));
+    break;
+  }
+  case "move-vc": print(unwrap(await api("PATCH", `/discord/guilds/${args[0]}/members/${args[1]}`, { channel_id: args[2] === "null" ? null : args[2] }))); break;
+  case "kick": print(await api("DELETE", `/discord/guilds/${args[0]}/members/${args[1]}`)); break;
+  case "role": print(await api(args[3] === "remove" ? "DELETE" : "PUT", `/discord/guilds/${args[0]}/members/${args[1]}/roles/${args[2]}`)); break;
+  case "voice-states": print(await api("GET", `/discord/voice-states${args[0] ? `?guild=${args[0]}` : ""}`)); break;
+  case "voice-status": print(await api("PUT", `/discord/channels/${args[0]}/voice-status`, { status: args.slice(1).join(" ") })); break;
+  case "ring": print(await api("POST", `/discord/channels/${args[0]}/call/ring`, { recipients: null })); break;
+  case "stop-ringing": print(await api("POST", `/discord/channels/${args[0]}/call/stop-ringing`, { recipients: null })); break;
+  case "sql": print(unwrap(await api("POST", "/discord/sql", { query: args.join(" ") }))); break;
+  case "tables": print(unwrap(await api("GET", "/discord/sql/tables"))); break;
+  case "find-message": print(unwrap(await api("GET", `/discord/cache/find-message/${args[0]}`))); break;
+  case "events":
+    if (flags.follow) { await followEvents(flags.event); break; }
+    print((await api("GET", `/discord/events?limit=${args[0] || 20}${flags.event ? `&event=${encodeURIComponent(flags.event)}` : ""}`)).events);
+    break;
+  case "inbox": print(await api(args[0] === "clear" ? "DELETE" : "GET", "/discord/inbox")); break;
+  case "outbox": print(await api("POST", "/discord/outbox", { recipient: args[0], content: args.slice(1).join(" ") })); break;
+  case "host-info": print(unwrap(await api("GET", "/discord/host-info"))); break;
+  case "place": print(unwrap(await api("GET", "/discord/current-place"))); break;
+  case "toast": print(await api("POST", "/discord/ui/toast", { text: args.join(" ") })); break;
+  case "notify": print(await api("POST", "/discord/ui/notify", { title: args[0], body: args.slice(1).join(" "), sticky: Boolean(flags.sticky) })); break;
+  case "copy": print(await api("POST", "/discord/ui/copy", { text: args.join(" ") })); break;
+  case "open-url": print(await api("POST", "/discord/ui/open-url", { url: args[0] })); break;
+  case "composer": print(await api("POST", "/discord/ui/insert-composer", { text: args.join(" ") })); break;
+  case "mark-read": print(await api("POST", "/discord/ui/mark-read", { guilds: args })); break;
+  case "game-activity": print(await api("POST", "/discord/ui/game-activity", { shown: args[0] !== "false" })); break;
+  case "account-switch": print(await api("POST", "/discord/ui/account-switch", { key: reqArg(args, 0, "key", "account-switch <key> <true|false>"), on: args[1] !== "false" })); break;
+  case "voice-toggle": print(await api("POST", "/discord/ui/voice", { action: reqArg(args, 0, "action", "voice-toggle <toggle-mute|toggle-deafen|leave>") })); break;
+  case "themes": print(unwrap(await api("GET", "/discord/appearance/themes"))); break;
+  case "apply-theme": print(await api("POST", "/discord/appearance/theme", { file: args.join(" ") })); break;
+  case "theme-css": print(await api("POST", "/discord/appearance/css", { css: args.join(" ") })); break;
+  case "clear-theme": print(await api("DELETE", "/discord/appearance/theme")); break;
+  case "fonts": print(unwrap(await api("GET", "/discord/appearance/fonts"))); break;
+  case "tweak": print(args[0] === "clear" ? await api("DELETE", "/discord/tweaks") : await api("POST", "/discord/tweaks/take", { name: args[0] })); break;
+  case "rpc": {
+    const body = args[2] ? JSON.parse(args.slice(2).join(" ")) : null;
+    print(await api("POST", "/discord/rpc", { method: args[0], path: args[1], body }));
+    break;
+  }
+  // --- Media ---
+  case "audio-devices": print(await api("GET", "/audio/devices")); break;
+  case "phoenix-prefs": print(await api("GET", "/audio/phoenix-prefs")); break;
+  case "mic": {
+    const sub = args[0] || "status";
+    if (sub === "create") print(await api("POST", "/audio/virtual-mic/create", {}));
+    else if (sub === "stop") print(await api("DELETE", "/audio/virtual-mic"));
+    else if (sub === "play") print(await api("POST", "/audio/virtual-mic/play", { file: args[1] }));
+    else if (sub === "tone") print(await api("POST", "/audio/virtual-mic/tone", { frequency: Number(args[1] || 440), duration: Number(args[2] || 1) }));
+    else print(await api("GET", "/audio/virtual-mic"));
+    break;
+  }
+  case "record": print(await api("POST", "/audio/record", { seconds: Number(args[0] || 3), format: flags.format || "wav", target: flags.target })); break;
+  case "play": print(await api("POST", "/audio/play", { file: args[0], target: flags.target })); break;
+  case "route-audio": print(await api("POST", "/audio/route", { direction: args[0], streamId: args[1], device: args[2] })); break;
+  case "app-mute": print(await api("POST", "/audio/app-mute", { streamId: args[0], mute: args[1] === "toggle" ? "toggle" : args[1] !== "false" })); break;
+  case "app-volume": print(await api("POST", "/audio/app-volume", { streamId: args[0], volume: Number(args[1]) })); break;
+  case "video-devices": print(await api("GET", "/video/devices")); break;
+  case "portal-camera": print(await api("GET", "/video/portal-camera")); break;
+  case "cam": {
+    const sub = args[0] || "status";
+    if (sub === "start") print(await api("POST", "/video/virtual-camera/start", {
+      mode: flags.mode || "pattern",
+      width: flags.width ? Number(flags.width) : undefined,
+      height: flags.height ? Number(flags.height) : undefined,
+      fps: flags.fps ? Number(flags.fps) : undefined,
+      pattern: flags.pattern,
+      file: flags.file,
+      text: flags.text,
+      withAudio: Boolean(flags["with-audio"]),
+      loop: !flags["no-loop"],
+    }));
+    else if (sub === "stop") print(await api("DELETE", "/video/virtual-camera"));
+    else print(await api("GET", "/video/virtual-camera"));
+    break;
+  }
+  case "capture-frame": print(await api("POST", "/video/capture-frame", { width: flags.width ? Number(flags.width) : undefined, height: flags.height ? Number(flags.height) : undefined })); break;
+  case "screenshot": print(await api("POST", "/video/screenshot", { mode: args[0] || "fullscreen" })); break;
+  case "screencast": {
+    const sub = args[0] || "status";
+    if (sub === "start") print(await api("POST", "/video/screencast/start", { sourceType: flags.window ? "window" : "monitor" }));
+    else if (sub === "stop") print(await api("DELETE", "/video/screencast"));
+    else print(await api("GET", "/video/screencast"));
+    break;
+  }
+  // --- Orca ---
+  case "orca-agents": print(await api("GET", "/agents")); break;
+  case "orca-models": print(await api("GET", `/models${args[0] ? `?agent=${encodeURIComponent(args[0])}` : ""}`)); break;
+  case "orca-sessions": print(await api("GET", "/sessions")); break;
+  case "orca-search": print(await api("GET", `/search?q=${encodeURIComponent(args.join(" "))}`)); break;
+  case "orca-worktrees": print(await api("GET", "/worktrees")); break;
+  case "orca-repos": print(await api("GET", "/orca/repos")); break;
+  case "orca-projects": print(await api("GET", "/orca/projects")); break;
+  case "orca-terminals": print(await api("GET", "/orca/terminals")); break;
+  case "orca-runs": print(await api("GET", "/orca/orchestration/runs")); break;
+  case "orca-tasks": print(await api("GET", "/orca/orchestration/tasks")); break;
+  case "orca-automations": print(await api("GET", "/orca/automations")); break;
+  case "orca-hosts": print(await api("GET", "/hosts")); break;
+  case "orca-envs": print(await api("GET", "/environments")); break;
+  case "orca-schema": print(await api("GET", `/orca/schema${flags.full ? "?full=1" : ""}`)); break;
+  case "orca-exec": print(await api("POST", "/orca/exec", { args })); break;
+  // --- Extended Discord & SQLite Hex Cache ---
+  case "edit-guild": {
+    const gid = reqId(args, 0, "guild_id", "edit-guild <gid> [--name ...] [--description ...]");
+    const patch = {};
+    if (flags.name) patch.name = flags.name;
+    if (flags.description !== undefined) patch.description = flags.description;
+    print(unwrap(await api("PATCH", `/discord/guilds/${gid}`, patch)));
+    break;
+  }
+  case "my-nick": {
+    const gid = reqId(args, 0, "guild_id", "my-nick <gid> [nick]");
+    print(unwrap(await api("PATCH", `/discord/guilds/${gid}/members/@me`, { nick: args.slice(1).join(" ") || null })));
+    break;
+  }
+  case "gif-search": {
+    const q = reqArg(args, 0, "query", "gif-search <query> [--limit 20]");
+    print(unwrap(await api("GET", `/discord/gifs/search?q=${encodeURIComponent(q)}&limit=${Number(flags.limit || 20)}`)));
+    break;
+  }
+  case "gif-trending": print(unwrap(await api("GET", "/discord/gifs/trending"))); break;
+  case "mentions": print(unwrap(await api("GET", `/discord/mentions?limit=${Number(args[0] || 20)}`))); break;
+  case "subscriptions": print(unwrap(await api("GET", "/discord/billing/subscriptions"))); break;
+  case "boosts": print(unwrap(await api("GET", "/discord/premium/subscriptions"))); break;
+  case "oauth2-apps": print(unwrap(await api("GET", "/discord/oauth2/tokens"))); break;
+  case "sticker-packs": print(unwrap(await api("GET", "/discord/sticker-packs"))); break;
+  case "forum-post": {
+    const cid = reqId(args, 0, "forum_channel_id", "forum-post <cid> <title> <body...>");
+    const name = reqArg(args, 1, "title", "forum-post <cid> <title> <body...>");
+    reqArg(args, 2, "body", "forum-post <cid> <title> <body...>");
+    print(unwrap(await api("POST", `/discord/forums/${cid}/post`, { name, content: args.slice(2).join(" ") })));
+    break;
+  }
+  case "bulk-delete": {
+    const cid = reqId(args, 0, "channel_id", "bulk-delete <cid> <mid1> <mid2>...");
+    print(await api("POST", `/discord/channels/${cid}/messages/bulk-delete`, { messages: args.slice(1) }));
+    break;
+  }
+  case "ack-bulk": {
+    const items = args.map((pair) => {
+      const [channel_id, message_id] = pair.split(":");
+      return { channel_id, message_id };
+    });
+    print(await api("POST", "/discord/read-states/ack-bulk", { read_states: items }));
+    break;
+  }
+  case "record-voice-msg": {
+    const cid = reqId(args, 0, "channel_id", "record-voice-msg <cid> [seconds] [--target <node>]");
+    print(await api("POST", `/discord/channels/${cid}/record-voice-message`, { seconds: Number(args[1] || 3), target: flags.target }));
+    break;
+  }
+  case "voice-regions": print(unwrap(await api("GET", "/discord/voice/regions"))); break;
+  case "cache-stats": print(await api("GET", "/discord/cache/stats")); break;
+  case "cache-users": print(await api("GET", `/discord/cache/users?q=${encodeURIComponent(args.join(" "))}&limit=${Number(flags.limit || 20)}`)); break;
+  case "cache-drafts": print(await api("GET", "/discord/cache/drafts")); break;
+  case "cache-read-states": print(await api("GET", "/discord/cache/read-states")); break;
+  default:
+    console.error(`Unknown command: ${cmd}. Run 'orca-discord help'.`);
+    process.exit(1);
+}
