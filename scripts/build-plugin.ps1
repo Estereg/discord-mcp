@@ -10,27 +10,26 @@ if (-not $SunbirdRepo -or -not (Test-Path $SunbirdRepo)) {
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$pluginSrc = Join-Path $repoRoot "plugin\orca-control"
-$dest = Join-Path $SunbirdRepo "plugins\orca-control"
+$pluginDir = Join-Path $repoRoot "plugin\orca-control"
+$distDir = Join-Path $repoRoot "dist"
+$manifestPath = Join-Path $SunbirdRepo "Cargo.toml"
 
-Write-Host "Copying plugin source to $dest"
-if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
-Copy-Item -Recurse -Force $pluginSrc $dest
+New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-Push-Location $SunbirdRepo
-try {
-    Write-Host "Building orca-control WASM component..."
-    & cargo run -p plugin-pack -- --dev orca-control
-    if ($LASTEXITCODE -ne 0) { throw "plugin-pack failed with exit code $LASTEXITCODE" }
-    if ($Install) {
-        $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
-        $pluginDir = Join-Path $localAppData "discord-phoenix\sunbird\plugins"
-        New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
-        $built = Get-ChildItem -Path $SunbirdRepo -Filter "orca-control.wasm" -Recurse | Select-Object -First 1
-        if (-not $built) { throw "Could not locate built orca-control.wasm" }
-        Copy-Item -Force $built.FullName (Join-Path $pluginDir "orca-control.wasm")
-        Write-Host "Installed to $(Join-Path $pluginDir 'orca-control.wasm')" -ForegroundColor Green
-    }
-} finally {
-    Pop-Location
+Write-Host "Building orca-control WASM component..."
+& cargo run --manifest-path $manifestPath -p plugin-pack -- $pluginDir --out $distDir
+if ($LASTEXITCODE -ne 0) { throw "plugin-pack failed with exit code $LASTEXITCODE" }
+
+$builtWasm = Join-Path $distDir "orca-control.wasm"
+if (-not (Test-Path $builtWasm)) {
+    throw "Could not locate built $builtWasm"
+}
+
+if ($Install) {
+    $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
+    $pluginOutDir = Join-Path $localAppData "discord-phoenix\sunbird\plugins"
+    New-Item -ItemType Directory -Force -Path $pluginOutDir | Out-Null
+    $dest = Join-Path $pluginOutDir "orca-control.wasm"
+    Copy-Item -Force $builtWasm $dest
+    Write-Host "Installed to $dest" -ForegroundColor Green
 }
