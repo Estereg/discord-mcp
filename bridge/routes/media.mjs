@@ -14,18 +14,21 @@ import {
   validatePathInside,
 } from "../state.mjs";
 
+import {
+  CONFIG_DIR,
+  IS_WINDOWS,
+  SCREENCAST_SCRIPT,
+  getAllowedUserDirs,
+  getPhoenixDataDir,
+  getPythonBin,
+} from "../platform.mjs";
+
 const ALLOWED_MEDIA_READ_DIRS = [
   AUDIO_DIR,
   VIDEO_DIR,
   DOWNLOAD_DIR,
-  path.join(os.homedir(), "Descargas"),
-  path.join(os.homedir(), "Imágenes"),
-  path.join(os.homedir(), "Música"),
-  path.join(os.homedir(), "Vídeos"),
-  path.join(os.homedir(), "Descargas/sunbird-orca"),
+  ...getAllowedUserDirs(),
 ];
-
-const SCREENCAST_SCRIPT = path.join(os.homedir(), "Descargas/sunbird-orca/scripts/screencast-portal.py");
 
 let VIRTUAL_MIC_MODULES = [];
 let VIRTUAL_CAM_PROCS = [];
@@ -184,6 +187,27 @@ export async function handleMediaRoute(req, res, url) {
 
   // --- Audio: Devices & Streams ---
   if (pathname === "/audio/devices" && req.method === "GET") {
+    if (IS_WINDOWS) {
+      const ps = await execCmd("powershell.exe", [
+        "-NoProfile", "-Command",
+        "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status,DeviceID | ConvertTo-Json -Compress",
+      ], 6000);
+      let devices = [];
+      try {
+        const parsed = JSON.parse(ps.stdout || "[]");
+        devices = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {}
+      return sendJson(res, 200, {
+        ok: true,
+        platform: "win32",
+        devices,
+        sinks: [],
+        sources: [],
+        sinkInputs: [],
+        sourceOutputs: [],
+        virtualMicActive: false,
+      });
+    }
     const [sinks, sources, sinkInputs, sourceOutputs] = await Promise.all([
       execCmd("pactl", ["list", "sinks"], 5000),
       execCmd("pactl", ["list", "sources"], 5000),
@@ -257,6 +281,12 @@ export async function handleMediaRoute(req, res, url) {
   }
 
   if (pathname === "/audio/virtual-mic/create" && req.method === "POST") {
+    if (IS_WINDOWS) {
+      return sendJson(res, 501, {
+        ok: false,
+        error: "Virtual microphone creation uses PipeWire on Linux. On Windows, install VB-Cable or a similar virtual audio device and route audio to it.",
+      });
+    }
     if (VIRTUAL_MIC_MODULES.length > 0) {
       return sendJson(res, 200, { ok: true, alreadyActive: true, modules: VIRTUAL_MIC_MODULES, sink: "orca_mic_sink", source: "orca_virtual_mic" });
     }
@@ -399,7 +429,7 @@ export async function handleMediaRoute(req, res, url) {
   }
 
   if (pathname === "/audio/phoenix-prefs" && req.method === "GET") {
-    const prefsPath = path.join(os.homedir(), ".local/share/discord-phoenix/device_prefs.json");
+    const prefsPath = path.join(getPhoenixDataDir(), "device_prefs.json");
     if (!fs.existsSync(prefsPath)) return sendJson(res, 404, { ok: false, error: "device_prefs.json not found" });
     const raw = JSON.parse(fs.readFileSync(prefsPath, "utf8"));
     const safe = {};
@@ -418,6 +448,16 @@ export async function handleMediaRoute(req, res, url) {
 
   // --- Video: Devices & Portal Camera Check ---
   if (pathname === "/video/devices" && req.method === "GET") {
+    if (IS_WINDOWS) {
+      const ff = await execCmd("ffmpeg", ["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"], 6000);
+      return sendJson(res, 200, {
+        ok: true,
+        platform: "win32",
+        devices: ff.stderr || ff.stdout,
+        portalCameraPresent: false,
+        pipewireVideoSources: [],
+      });
+    }
     const [v4l2, portal, dump] = await Promise.all([
       execCmd("v4l2-ctl", ["--list-devices"], 5000),
       execCmd("gdbus", [
@@ -482,6 +522,12 @@ export async function handleMediaRoute(req, res, url) {
   }
 
   if (pathname === "/video/virtual-camera/start" && req.method === "POST") {
+    if (IS_WINDOWS) {
+      return sendJson(res, 501, {
+        ok: false,
+        error: "Virtual camera creation uses PipeWire on Linux. On Windows, use OBS Virtual Camera or a DirectShow virtual camera driver.",
+      });
+    }
     const body = await parseBody(req);
     const replace = body.replace !== false;
     const isRunning = VIRTUAL_CAM_PROCS.length > 0 && VIRTUAL_CAM_PROCS.some((p) => p && !p.killed);
@@ -631,11 +677,27 @@ export async function handleMediaRoute(req, res, url) {
     }
   }
 
-  // --- Video: Wayland Screenshot ---
+  // --- Video: Screenshot (Linux spectacle / Windows PowerShell System.Drawing) ---
   if (pathname === "/video/screenshot" && req.method === "POST") {
     const body = await parseBody(req);
     ensureDir(VIDEO_DIR);
     const outFile = path.join(VIDEO_DIR, `shot-${Date.now()}.png`);
+    if (IS_WINDOWS) {
+      const escapedOut = outFile.replace(/'/g, "''");
+      const psScript = [
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing",
+        "$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds",
+        "$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height",
+        "$g = [System.Drawing.Graphics]::FromImage($bmp)",
+        "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)",
+        `$bmp.Save('${escapedOut}', [System.Drawing.Imaging.ImageFormat]::Png)`,
+        "$g.Dispose(); $bmp.Dispose()",
+      ].join("; ");
+      const r = await execCmd("powershell.exe", ["-NoProfile", "-Command", psScript], 10000);
+      const exists = fs.existsSync(outFile);
+      const bytes = exists ? fs.statSync(outFile).size : 0;
+      return sendJson(res, exists && bytes > 0 ? 200 : 500, { ok: exists && bytes > 0, file: outFile, bytes, error: r.ok ? null : (r.stderr || "Screenshot failed") });
+    }
     const flag = body.mode === "activewindow" ? "-a" : (body.mode === "windowundercursor" ? "-u" : "-f");
     let r = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -651,25 +713,31 @@ export async function handleMediaRoute(req, res, url) {
   // --- Video: Wayland xdg-desktop-portal ScreenCast (60 FPS GPU-accelerated) ---
   if (pathname === "/video/screencast" && req.method === "GET") {
     const running = Boolean(SCREENCAST_PROC && !SCREENCAST_PROC.killed && SCREENCAST_PROC.exitCode === null);
-    const tokenFile = path.join(os.homedir(), ".config/sunbird-orca/screencast.token");
+    const tokenFile = path.join(CONFIG_DIR, "screencast.token");
     return sendJson(res, 200, {
       ok: true,
       running,
       pid: running ? SCREENCAST_PROC.pid : null,
       hasRestoreToken: fs.existsSync(tokenFile),
       meta: running ? SCREENCAST_META : null,
-      scriptAvailable: fs.existsSync(SCREENCAST_SCRIPT),
+      scriptAvailable: !IS_WINDOWS && fs.existsSync(SCREENCAST_SCRIPT),
     });
   }
 
   if (pathname === "/video/screencast/start" && req.method === "POST") {
+    if (IS_WINDOWS) {
+      return sendJson(res, 501, {
+        ok: false,
+        error: "Wayland xdg-desktop-portal ScreenCast is Linux-only. On Windows, use POST /video/screenshot for captures or OBS/Windows Graphics Capture for continuous streaming.",
+      });
+    }
     if (!fs.existsSync(SCREENCAST_SCRIPT)) {
       throw new HttpError(500, "screencast-portal.py helper missing");
     }
     stopScreencastSync();
     const body = await parseBody(req);
     const sourceType = body.sourceType === "window" ? "2" : "1"; // 1=MONITOR, 2=WINDOW
-    const child = spawn("python3", [SCREENCAST_SCRIPT, "--source-type", sourceType], {
+    const child = spawn(getPythonBin(), [SCREENCAST_SCRIPT, "--source-type", sourceType], {
       stdio: ["ignore", "pipe", "pipe"],
     });
     SCREENCAST_PROC = child;

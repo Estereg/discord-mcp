@@ -33,17 +33,13 @@ import {
   waitForQueue,
 } from "../state.mjs";
 import { analyzeAudioWaveform } from "./media.mjs";
+import { getAllowedUserDirs } from "../platform.mjs";
 
 const ALLOWED_UPLOAD_DIRS = [
   AUDIO_DIR,
   VIDEO_DIR,
   DOWNLOAD_DIR,
-  path.join(os.homedir(), "Descargas"),
-  path.join(os.homedir(), "Imágenes"),
-  path.join(os.homedir(), "Documentos"),
-  path.join(os.homedir(), "Vídeos"),
-  path.join(os.homedir(), "Música"),
-  path.join(os.homedir(), "Descargas/sunbird-orca"),
+  ...getAllowedUserDirs(),
 ];
 
 const SPECIAL_RPC_METHODS = new Set([

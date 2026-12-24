@@ -4,18 +4,27 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  AUDIO_DIR,
+  CONFIG_DIR,
+  DOWNLOAD_DIR,
+  IS_WINDOWS,
+  ORCA_BIN,
+  PLATFORM,
+  TOKEN_PATH,
+  VIDEO_DIR,
+  execTool,
+  getDefaultOrcaCwd,
+  isPathInside,
+  protectSecretFile,
+} from "./platform.mjs";
 
 export const execFileAsync = promisify(execFile);
 
 export const HOST = "127.0.0.1";
 export const PORT = Number(process.env.ORCA_BRIDGE_PORT || 7842);
 export const BRIDGE_VERSION = "1.0.0";
-export const ORCA_BIN = process.env.ORCA_BIN || path.join(os.homedir(), ".config/orca/linux-orca-cli-shim/orca");
-export const CONFIG_DIR = path.join(os.homedir(), ".config/sunbird-orca");
-export const TOKEN_PATH = path.join(CONFIG_DIR, "bridge.token");
-export const AUDIO_DIR = "/tmp/sunbird-orca-audio";
-export const VIDEO_DIR = "/tmp/sunbird-orca-video";
-export const DOWNLOAD_DIR = "/tmp/sunbird-orca-downloads";
+export { ORCA_BIN, CONFIG_DIR, TOKEN_PATH, AUDIO_DIR, VIDEO_DIR, DOWNLOAD_DIR };
 export const MAX_BODY_BYTES = 12 * 1024 * 1024; // 12 MB (supports base64 file uploads)
 export const MAX_EVENTS = 1000;
 export const MAX_INBOX = 200;
@@ -24,10 +33,14 @@ export function ensureToken() {
   fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   if (fs.existsSync(TOKEN_PATH)) {
     const existing = fs.readFileSync(TOKEN_PATH, "utf8").trim();
-    if (existing.length >= 32) return existing;
+    if (existing.length >= 32) {
+      protectSecretFile(TOKEN_PATH);
+      return existing;
+    }
   }
   const token = crypto.randomBytes(32).toString("hex");
   fs.writeFileSync(TOKEN_PATH, token + "\n", { mode: 0o600 });
+  protectSecretFile(TOKEN_PATH);
   return token;
 }
 
@@ -95,26 +108,17 @@ export async function parseBody(req, maxBytes = MAX_BODY_BYTES) {
 }
 
 export function execCmd(bin, args, timeout = 10000, maxBuffer = 8 * 1024 * 1024) {
-  return new Promise((resolve) => {
-    execFile(bin, args, { timeout, maxBuffer }, (err, stdout, stderr) => {
-      resolve({
-        ok: !err,
-        code: err ? (err.code ?? 1) : 0,
-        stdout: (stdout || "").trim(),
-        stderr: (stderr || "").trim(),
-        error: err ? err.message : null,
-      });
-    });
-  });
+  return execTool(bin, args, timeout, maxBuffer);
 }
 
 export async function runOrca(args, timeoutMs = 15000, cwd = null) {
-  const defaultCwd = process.env.ORCA_CWD || path.join(os.homedir(), "Descargas/phoenix-quiet");
-  const effectiveCwd = cwd || (fs.existsSync(defaultCwd) ? defaultCwd : os.homedir());
+  const effectiveCwd = cwd || getDefaultOrcaCwd();
   const { stdout, stderr } = await execFileAsync(ORCA_BIN, args, {
     timeout: timeoutMs,
     maxBuffer: 8 * 1024 * 1024,
     cwd: effectiveCwd,
+    windowsHide: true,
+    shell: IS_WINDOWS && /\.(cmd|bat)$/i.test(ORCA_BIN),
   });
   return { stdout: (stdout || "").trim(), stderr: (stderr || "").trim() };
 }
@@ -124,10 +128,7 @@ export function validatePathInside(allowedDirs, filePath) {
     throw new HttpError(400, "Missing file path");
   }
   const resolved = path.resolve(filePath.trim());
-  const inAllowed = allowedDirs.some((dir) => {
-    const base = path.resolve(dir);
-    return resolved === base || resolved.startsWith(base + path.sep);
-  });
+  const inAllowed = allowedDirs.some((dir) => isPathInside(dir, resolved));
   if (!inAllowed) {
     throw new HttpError(400, `File path must be inside one of: ${allowedDirs.join(", ")}`);
   }
@@ -135,7 +136,7 @@ export function validatePathInside(allowedDirs, filePath) {
     const real = fs.realpathSync(resolved);
     const realAllowed = allowedDirs.some((dir) => {
       const base = fs.existsSync(dir) ? fs.realpathSync(dir) : path.resolve(dir);
-      return real === base || real.startsWith(base + path.sep);
+      return isPathInside(base, real);
     });
     if (!realAllowed) {
       throw new HttpError(400, "Symlink resolves outside allowed directories");
@@ -368,6 +369,7 @@ export function getHealthSnapshot(statusText = null) {
   return {
     ok: true,
     bridgeVersion: BRIDGE_VERSION,
+    platform: PLATFORM,
     uptimeSec: Math.floor((now - GATEWAY_STATE.startedAt) / 1000),
     pluginConnected,
     pluginVersion: GATEWAY_STATE.plugin.version,

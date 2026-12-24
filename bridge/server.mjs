@@ -12,6 +12,7 @@ import {
 import { handleDiscordRoute } from "./routes/discord.mjs";
 import { cleanupMedia, handleMediaRoute } from "./routes/media.mjs";
 import { handleOrcaRoute } from "./routes/orca.mjs";
+import { getPlatformCapabilities } from "./platform.mjs";
 
 const server = http.createServer(async (req, res) => {
   req.on("error", () => {});
@@ -35,6 +36,11 @@ const server = http.createServer(async (req, res) => {
     // All other routes require timing-safe Bearer token
     if (!isAuthorized(req)) {
       return sendJson(res, 401, { ok: false, error: "Unauthorized" });
+    }
+
+    if (pathname === "/platform/capabilities" && req.method === "GET") {
+      const caps = await getPlatformCapabilities();
+      return sendJson(res, 200, { ok: true, ...caps });
     }
 
     if (pathname === "/schema" && req.method === "GET") {

@@ -27,14 +27,14 @@ flowchart LR
 | Media | Virtual microphone, virtual camera |
 | Desktop | Screenshots, Wayland screencasting |
 | Orca | Allowlisted CLI operations |
-| Integration | MCP (48 tools), CLI, Sunbird slash commands |
+| Integration | MCP (48 tools for T3 Code and Orca), CLI, Sunbird slash commands |
 
 ## What is inside
 
-- `mcp/server.mjs` Zero-dependency stdio MCP server (protocol `2024-11-05`) with 48 tools for Discord, PipeWire media, and Orca bridge calls.
+- `mcp/server.mjs` Zero-dependency stdio MCP server (protocol `2024-11-05`) with 48 tools for Discord, media, and bridge calls, compatible with T3 Code and Orca.
 - `bridge/` Zero-dependency Node.js HTTP server bound to `127.0.0.1:7842` with a local Bearer token. Handles Discord RPC queueing, file uploads, voice messages, SSE event streaming, PipeWire virtual mic and camera control, and allowlisted Orca CLI calls.
 - `plugin/orca-control/` Rust WASM plugin for Sunbird. Adds `/orca` slash commands, right-click context menus, Gateway event forwarding, SQLite cache reads, and native client RPCs.
-- `bin/orca-discord` Command-line tool covering the same Discord, PipeWire media, and Orca bridge commands, with JSON output, `--help`, and bash/zsh completions.
+- `bin/orca-discord` Command-line tool covering the same Discord, media, and bridge commands used by T3 Code and Orca, with JSON output, `--help`, and bash/zsh completions.
 - `scripts/screencast-portal.py` Optional Wayland `xdg-desktop-portal` ScreenCast relay into the PipeWire virtual camera.
 - `skills/orca-discord/SKILL.md` Agent skill guide describing the CLI and MCP surface.
 - `tests/` Automated security, bridge, media, CLI, MCP, and optional live Discord tests.
@@ -43,7 +43,7 @@ flowchart LR
 
 - Linux with Node.js 22+
 - Discord Phoenix with Sunbird installed
-- Optional: Orca CLI (`orca`) for the Orca management endpoints
+- Optional: T3 Code (`~/.t3/userdata/settings.json`) and/or Orca CLI (`orca`) for MCP and agent integration
 - Optional for media commands: PipeWire (`pactl`, `pw-record`, `pw-play`), FFmpeg, GStreamer (`pipewiresink` and `pipewiresrc`), and `spectacle` on KDE Wayland
 
 ## Setup
@@ -161,8 +161,21 @@ This is an unofficial integration and is not affiliated with or endorsed by Disc
 
 ## Compatibility
 
-- Tested on Linux with Node.js 22+, Discord Phoenix with Sunbird, and PipeWire.
-- T3 Code stdio MCP compatibility has been verified via JSON-RPC 2.0 handshake (`protocolVersion: "2024-11-05"`), tool listing (48 tools), and a live `discord_health` call.
+| Component | Linux | Windows 10 / 11 |
+| --- | --- | --- |
+| MCP server (`mcp/server.mjs`) | Verified | Supported (needs live Windows run) |
+| Bridge HTTP (`bridge/server.mjs`) | Verified | Supported (needs live Windows run) |
+| CLI (`bin/orca-discord` / `.cmd`) | Verified | Supported via `orca-discord.cmd` |
+| Token storage & ACL | `0600` in `~/.config/sunbird-orca` | `icacls` in `%APPDATA%\sunbird-orca` |
+| Screenshots (`/video/screenshot`) | `spectacle` (KDE Wayland) | PowerShell `System.Drawing` |
+| Audio/video device listing | `pactl` / `v4l2-ctl` / `pw-dump` | PowerShell / FFmpeg DirectShow |
+| Virtual mic & camera creation | PipeWire / GStreamer | Returns `501` (use VB-Cable / OBS) |
+| Wayland ScreenCast portal | `xdg-desktop-portal` + Python | Returns `501` (use OBS / WGC) |
+| Sunbird WASM plugin | `scripts/build-plugin.sh` | `scripts/build-plugin.ps1` |
+
+- T3 Code stdio MCP compatibility has been verified on Linux via JSON-RPC 2.0 handshake (`protocolVersion: "2024-11-05"`), tool listing (48 tools), and a live `discord_health` call.
+- On Windows, run `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -ConfigureT3Code` to create the config directory, generate and protect `bridge.token`, and optionally register `discord-mcp` in T3 Code.
+- A GitHub Actions matrix (`.github/workflows/ci.yml`) runs syntax checks and `tests/09-cross-platform.test.mjs` on both `ubuntu-latest` and `windows-latest`.
 
 ## Contributing
 

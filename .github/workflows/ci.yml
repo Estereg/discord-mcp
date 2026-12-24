@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Run cross-platform unit tests
+        run: node --test tests/09-cross-platform.test.mjs
+
+      - name: Syntax check core modules
+        shell: bash
+        run: |
+          node --check bridge/platform.mjs
+          node --check bridge/state.mjs
+          node --check bridge/server.mjs
+          node --check bridge/routes/discord.mjs
+          node --check bridge/routes/media.mjs
+          node --check bridge/routes/orca.mjs
+          node --check mcp/server.mjs
+          node --check bin/orca-discord

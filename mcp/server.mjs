@@ -1,15 +1,27 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency MCP (Model Context Protocol) JSON-RPC 2.0 stdio server
- * exposing Discord Phoenix (via Sunbird), PipeWire Media, and Orca Bridge tools.
+ * exposing Discord Phoenix (via Sunbird), Media, and Bridge tools to T3 Code and Orca.
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
+function getTokenFile() {
+  if (process.env.SUNBIRD_ORCA_CONFIG_DIR) {
+    return path.join(path.resolve(process.env.SUNBIRD_ORCA_CONFIG_DIR), "bridge.token");
+  }
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+    return path.join(appData, "sunbird-orca", "bridge.token");
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  return path.join(xdg, "sunbird-orca", "bridge.token");
+}
+
 const BASE = process.env.SUNBIRD_ORCA_BRIDGE || "http://127.0.0.1:7842";
-const TOKEN_FILE = path.join(os.homedir(), ".config/sunbird-orca/bridge.token");
+const TOKEN_FILE = getTokenFile();
 
 function getToken() {
   return process.env.ORCA_BRIDGE_TOKEN || fs.readFileSync(TOKEN_FILE, "utf8").trim();
