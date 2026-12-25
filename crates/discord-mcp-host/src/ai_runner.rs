@@ -518,7 +518,7 @@ pub fn parse_arg_template(template: &str, prompt: &str, model: &str) -> Vec<Stri
     tokens
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn windows_quote(value: &str) -> String {
     if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c == '"') {
         format!("\"{}\"", value.replace('"', "\\\""))
@@ -527,7 +527,7 @@ fn windows_quote(value: &str) -> String {
     }
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn is_windows_script(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -665,6 +665,102 @@ async fn run_exec(
     }
 }
 
+fn build_cli_invocation(
+    provider: &str,
+    prompt: &str,
+    cfg: &AiConfig,
+    codex_out: Option<&Path>,
+) -> Result<(String, Vec<String>, Option<String>), String> {
+    match provider {
+        "antigravity" => {
+            let mut args = vec![
+                "--disable-slash-commands".into(),
+                "--output-format".into(),
+                "text".into(),
+            ];
+            if !cfg.default_model.is_empty() {
+                args.push("--model".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push("--print".into());
+            args.push(prompt.to_owned());
+            Ok(("Antigravity".into(), args, None))
+        }
+        "codex" => {
+            let mut args = vec![
+                "exec".into(),
+                "--skip-git-repo-check".into(),
+                "--ephemeral".into(),
+                "--sandbox".into(),
+                "read-only".into(),
+            ];
+            if let Some(out_path) = codex_out {
+                args.push("-o".into());
+                args.push(out_path.to_string_lossy().into_owned());
+            }
+            if !cfg.default_model.is_empty() {
+                args.push("-m".into());
+                args.push(cfg.default_model.clone());
+            }
+            Ok(("Codex".into(), args, Some(prompt.to_owned())))
+        }
+        "claude" => {
+            let mut args = vec!["--input-format".into(), "text".into()];
+            if !cfg.default_model.is_empty() {
+                args.push("--model".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push("-p".into());
+            Ok(("Claude Code".into(), args, Some(prompt.to_owned())))
+        }
+        "cursor-cli" => {
+            let mut args = vec!["-p".into()];
+            if !cfg.default_model.is_empty() {
+                args.push("--model".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push(prompt.to_owned());
+            Ok(("Cursor Agent".into(), args, None))
+        }
+        "opencode" => {
+            let mut args = vec!["run".into()];
+            if !cfg.default_model.is_empty() {
+                args.push("-m".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push(prompt.to_owned());
+            Ok(("OpenCode".into(), args, None))
+        }
+        "gemini" => {
+            let mut args = Vec::new();
+            if !cfg.default_model.is_empty() {
+                args.push("-m".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push("-p".into());
+            args.push(String::new());
+            Ok(("Gemini CLI".into(), args, Some(prompt.to_owned())))
+        }
+        "ollama" => {
+            let model = if cfg.default_model.is_empty() {
+                "llama3.2"
+            } else {
+                &cfg.default_model
+            };
+            Ok((
+                format!("Ollama ({model})"),
+                vec!["run".into(), model.to_owned(), prompt.to_owned()],
+                None,
+            ))
+        }
+        "orca" => Err(
+            "orca: the CLI controls an Orca workspace but does not expose a documented text-completion command; select Orca Desktop or configure a supported CLI provider"
+                .into(),
+        ),
+        _ => Err(format!("Unsupported provider: {provider}")),
+    }
+}
+
 async fn run_single(
     provider: &str,
     prompt: &str,
@@ -685,6 +781,9 @@ async fn run_single(
         return Err(format!(
             "{provider}: desktop mode requires a desktop provider"
         ));
+    }
+    if provider == "orca" {
+        return Err(build_cli_invocation("orca", prompt, cfg, None).unwrap_err());
     }
     let bin = resolve_provider_bin(provider, &cfg.custom_bin)
         .ok_or_else(|| format!("{provider}: executable not found"))?;
@@ -716,158 +815,56 @@ async fn run_single(
         ));
     }
 
-    match provider {
-        "custom" => {
-            let label = bin
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            if mode == "stdin" {
-                let args = parse_arg_template(&cfg.custom_args, "", &cfg.default_model);
-                let out = run_exec(&bin, &args, Some(prompt), 60).await?;
-                if out.is_empty() {
-                    return Err("custom(stdin): empty output".into());
-                }
-                Ok((label, out))
-            } else {
-                let args = parse_arg_template(&cfg.custom_args, prompt, &cfg.default_model);
-                let out = run_exec(&bin, &args, None, 60).await?;
-                if out.is_empty() {
-                    return Err("custom: empty output".into());
-                }
-                Ok((label, out))
-            }
-        }
-        "antigravity" => {
-            let mut args = vec![
-                "--disable-slash-commands".into(),
-                "--output-format".into(),
-                "text".into(),
-            ];
-            if !cfg.default_model.is_empty() {
-                args.push("--model".into());
-                args.push(cfg.default_model.clone());
-            }
-            args.push("--print".into());
-            args.push(prompt.to_owned());
-            let out = run_exec(&bin, &args, None, 60).await?;
-            if out.is_empty() {
-                return Err("antigravity: empty output".into());
-            }
-            Ok(("Antigravity".into(), out))
-        }
-        "codex" => {
-            let tmp = env::temp_dir().join(format!("dms-codex-{}.txt", uuid::Uuid::new_v4()));
-            let mut args = vec![
-                "exec".into(),
-                "--skip-git-repo-check".into(),
-                "--ephemeral".into(),
-                "--sandbox".into(),
-                "read-only".into(),
-                "-o".into(),
-                tmp.to_string_lossy().into_owned(),
-            ];
-            if !cfg.default_model.is_empty() {
-                args.push("-m".into());
-                args.push(cfg.default_model.clone());
-            }
-            let res = run_exec(&bin, &args, Some(prompt), 60).await;
-            let text = fs::read_to_string(&tmp)
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_default();
-            let _ = fs::remove_file(&tmp);
-            match res {
-                Ok(stdout) => {
-                    let final_text = if !text.is_empty() { text } else { stdout };
-                    if final_text.is_empty() {
-                        Err("codex: empty output".into())
-                    } else {
-                        Ok(("Codex".into(), final_text))
-                    }
-                }
-                Err(e) => Err(format!("codex: {e}")),
-            }
-        }
-        "claude" => {
-            let mut args = Vec::new();
-            if !cfg.default_model.is_empty() {
-                args.push("--model".into());
-                args.push(cfg.default_model.clone());
-            }
-            args.push("-p".into());
-            args.insert(0, "--input-format".into());
-            args.insert(1, "text".into());
+    if provider == "custom" {
+        let label = bin
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if mode == "stdin" {
+            let args = parse_arg_template(&cfg.custom_args, "", &cfg.default_model);
             let out = run_exec(&bin, &args, Some(prompt), 60).await?;
             if out.is_empty() {
-                return Err("claude: empty output".into());
+                return Err("custom(stdin): empty output".into());
             }
-            Ok(("Claude Code".into(), out))
+            return Ok((label, out));
         }
-        "cursor-cli" => {
-            let mut args = vec!["-p".into()];
-            if !cfg.default_model.is_empty() {
-                args.push("--model".into());
-                args.push(cfg.default_model.clone());
-            }
-            args.push(prompt.to_owned());
-            let out = run_exec(&bin, &args, None, 60).await?;
-            if out.is_empty() {
-                return Err("cursor-cli: empty output".into());
-            }
-            Ok(("Cursor Agent".into(), out))
+        let args = parse_arg_template(&cfg.custom_args, prompt, &cfg.default_model);
+        let out = run_exec(&bin, &args, None, 60).await?;
+        if out.is_empty() {
+            return Err("custom: empty output".into());
         }
-        "opencode" => {
-            let mut args = vec!["run".into()];
-            if !cfg.default_model.is_empty() {
-                args.push("-m".into());
-                args.push(cfg.default_model.clone());
-            }
-            args.push(prompt.to_owned());
-            let out = run_exec(&bin, &args, None, 60).await?;
-            if out.is_empty() {
-                return Err("opencode: empty output".into());
-            }
-            Ok(("OpenCode".into(), out))
-        }
-        "gemini" => {
-            let mut args = Vec::new();
-            if !cfg.default_model.is_empty() {
-                args.push("-m".into());
-                args.push(cfg.default_model.clone());
-            }
-            args.push("-p".into());
-            args.push("".into());
-            let out = run_exec(&bin, &args, Some(prompt), 60).await?;
-            if out.is_empty() {
-                return Err("gemini: empty output".into());
-            }
-            Ok(("Gemini CLI".into(), out))
-        }
-        "ollama" => {
-            let model = if cfg.default_model.is_empty() {
-                "llama3.2"
-            } else {
-                &cfg.default_model
-            };
-            let out = run_exec(
-                &bin,
-                &["run".into(), model.to_owned(), prompt.to_owned()],
-                None,
-                60,
-            )
-            .await?;
-            if out.is_empty() {
-                return Err("ollama: empty output".into());
-            }
-            Ok((format!("Ollama ({model})"), out))
-        }
-        "orca" => {
-            Err("orca: the CLI controls an Orca workspace but does not expose a documented text-completion command; select Orca Desktop or configure a supported CLI provider".into())
-        }
-        _ => Err(format!("Unsupported provider: {provider}")),
+        return Ok((label, out));
     }
+
+    if provider == "codex" {
+        let tmp = env::temp_dir().join(format!("dms-codex-{}.txt", uuid::Uuid::new_v4()));
+        let (label, args, stdin_text) = build_cli_invocation("codex", prompt, cfg, Some(&tmp))?;
+        let res = run_exec(&bin, &args, stdin_text.as_deref(), 60).await;
+        let text = fs::read_to_string(&tmp)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        let _ = fs::remove_file(&tmp);
+        return match res {
+            Ok(stdout) => {
+                let final_text = if !text.is_empty() { text } else { stdout };
+                if final_text.is_empty() {
+                    Err("codex: empty output".into())
+                } else {
+                    Ok((label, final_text))
+                }
+            }
+            Err(e) => Err(format!("codex: {e}")),
+        };
+    }
+
+    let (label, args, stdin_text) = build_cli_invocation(provider, prompt, cfg, None)?;
+    let out = run_exec(&bin, &args, stdin_text.as_deref(), 60).await?;
+    if out.is_empty() {
+        return Err(format!("{provider}: empty output"));
+    }
+    Ok((label, out))
 }
 
 pub async fn run_ai_task(
@@ -1016,5 +1013,94 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let (_, output) = result.unwrap();
         assert!(output.contains("sample message"));
+    }
+
+    #[test]
+    fn builds_verified_cli_invocations_for_all_providers() {
+        let cfg = AiConfig {
+            default_model: "test-model".into(),
+            ..Default::default()
+        };
+
+        let (_, agy_args, agy_stdin) =
+            build_cli_invocation("antigravity", "hello", &cfg, None).unwrap();
+        assert_eq!(
+            agy_args,
+            vec![
+                "--disable-slash-commands",
+                "--output-format",
+                "text",
+                "--model",
+                "test-model",
+                "--print",
+                "hello"
+            ]
+        );
+        assert!(agy_stdin.is_none());
+
+        let out_path = Path::new("/tmp/codex-out.txt");
+        let (_, codex_args, codex_stdin) =
+            build_cli_invocation("codex", "hello", &cfg, Some(out_path)).unwrap();
+        assert_eq!(
+            codex_args,
+            vec![
+                "exec",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--sandbox",
+                "read-only",
+                "-o",
+                "/tmp/codex-out.txt",
+                "-m",
+                "test-model"
+            ]
+        );
+        assert_eq!(codex_stdin.as_deref(), Some("hello"));
+
+        let (_, claude_args, claude_stdin) =
+            build_cli_invocation("claude", "hello", &cfg, None).unwrap();
+        assert_eq!(
+            claude_args,
+            vec!["--input-format", "text", "--model", "test-model", "-p"]
+        );
+        assert_eq!(claude_stdin.as_deref(), Some("hello"));
+
+        let (_, gemini_args, gemini_stdin) =
+            build_cli_invocation("gemini", "hello", &cfg, None).unwrap();
+        assert_eq!(gemini_args, vec!["-m", "test-model", "-p", ""]);
+        assert_eq!(gemini_stdin.as_deref(), Some("hello"));
+
+        let (_, opencode_args, opencode_stdin) =
+            build_cli_invocation("opencode", "hello", &cfg, None).unwrap();
+        assert_eq!(opencode_args, vec!["run", "-m", "test-model", "hello"]);
+        assert!(opencode_stdin.is_none());
+
+        let (_, cursor_args, cursor_stdin) =
+            build_cli_invocation("cursor-cli", "hello", &cfg, None).unwrap();
+        assert_eq!(cursor_args, vec!["-p", "--model", "test-model", "hello"]);
+        assert!(cursor_stdin.is_none());
+
+        let (ollama_label, ollama_args, ollama_stdin) =
+            build_cli_invocation("ollama", "hello", &AiConfig::default(), None).unwrap();
+        assert_eq!(ollama_label, "Ollama (llama3.2)");
+        assert_eq!(ollama_args, vec!["run", "llama3.2", "hello"]);
+        assert!(ollama_stdin.is_none());
+
+        let orca_err = build_cli_invocation("orca", "hello", &cfg, None).unwrap_err();
+        assert!(orca_err.contains("Orca Desktop"));
+    }
+
+    #[test]
+    fn windows_script_detection_and_quoting() {
+        assert!(is_windows_script(Path::new("C:\\tools\\codex.cmd")));
+        assert!(is_windows_script(Path::new("C:\\tools\\run.BAT")));
+        assert!(is_windows_script(Path::new("C:\\tools\\script.ps1")));
+        assert!(!is_windows_script(Path::new("C:\\tools\\codex.exe")));
+        assert_eq!(windows_quote("plain"), "plain");
+        assert_eq!(
+            windows_quote("C:\\Program Files\\tool.cmd"),
+            "\"C:\\Program Files\\tool.cmd\""
+        );
+        assert_eq!(windows_quote("say \"hi\""), "\"say \\\"hi\\\"\"");
     }
 }

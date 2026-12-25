@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use rand::RngCore;
 use serde::Serialize;
 
-pub const BRIDGE_VERSION: &str = "1.0.0";
+pub const BRIDGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const HOST: &str = "127.0.0.1";
 
 pub fn bridge_port() -> u16 {
