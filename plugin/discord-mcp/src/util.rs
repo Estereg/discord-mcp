@@ -46,10 +46,24 @@ pub fn encode_base64(input: &[u8]) -> String {
 }
 
 pub fn is_loopback_url(url: &str) -> bool {
-   url.starts_with("http://127.0.0.1:")
-      || url.starts_with("http://localhost:")
-      || url == "http://127.0.0.1"
-      || url == "http://localhost"
+   let Some(rest) = url.strip_prefix("http://") else {
+      return false;
+   };
+   let authority = rest.split('/').next().unwrap_or("");
+   if authority.contains('@') {
+      return false;
+   }
+   let (host, port) = match authority.split_once(':') {
+      Some((h, p)) => (h, Some(p)),
+      None => (authority, None),
+   };
+   if host != "127.0.0.1" && host != "localhost" {
+      return false;
+   }
+   match port {
+      None => true,
+      Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok(),
+   }
 }
 
 #[cfg(test)]
@@ -82,7 +96,11 @@ mod tests {
    fn loopback_url_check_blocks_remote_hosts() {
       assert!(is_loopback_url("http://127.0.0.1:7842"));
       assert!(is_loopback_url("http://localhost:7842"));
+      assert!(is_loopback_url("http://127.0.0.1"));
+      assert!(is_loopback_url("http://localhost"));
       assert!(!is_loopback_url("https://example.com"));
       assert!(!is_loopback_url("http://192.168.1.10:7842"));
+      assert!(!is_loopback_url("http://localhost:7842@evil.com"));
+      assert!(!is_loopback_url("http://127.0.0.1:abc"));
    }
 }

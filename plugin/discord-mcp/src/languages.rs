@@ -300,11 +300,16 @@ pub fn build_explain_prompt(lang: &Language) -> String {
    )
 }
 
-/// Build an internal English prompt for queuing a message for AI analysis in `lang`.
-pub fn build_analyze_prompt(lang: &Language) -> String {
+/// Build an internal English prompt for summarizing recent messages from a Discord channel.
+pub fn build_channel_digest_prompt(lang: &Language) -> String {
    format!(
-      "Analyze the following Discord message and provide helpful context or wait for user instructions.\n\
-      Respond strictly in {} ({}, code {}).",
+      "Summarize the main topics, announcements, decisions, dates, and useful links from the following recent Discord channel messages.\n\
+      Strict rules:\n\
+      1. Group related points cleanly and avoid repetition.\n\
+      2. Preserve exact dates, deadlines, and URLs present in the messages.\n\
+      3. Never invent information not present in the messages.\n\
+      4. Keep the summary concise, structured, and easy to scan.\n\
+      5. Write the entire response strictly in {} ({}, code {}).",
       lang.en, lang.native, lang.code
    )
 }
