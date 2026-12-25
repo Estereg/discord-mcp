@@ -309,14 +309,15 @@ pub fn build_explain_prompt(lang: &Language) -> String {
 /// Build an internal English prompt for summarizing recent messages from a Discord channel.
 pub fn build_channel_digest_prompt(lang: &Language) -> String {
    format!(
-      "Synthesize and organize the following recent Discord channel messages into a complete, lossless channel digest.\n\
+      "Synthesize and organize the following recent Discord channel messages into a complete, lossless, high-clarity channel digest.\n\
       Task rules:\n\
-      1. Group related discussions into clear thematic ## sections (2 to 8 top-level ## sections depending on topic diversity) so each section can be navigated directly.\n\
+      1. Group related discussions into clear thematic ## sections (2 to 7 top-level ## sections depending on topic diversity) so each section can be navigated directly.\n\
       2. Condense phrasing and eliminate pure repetition WITHOUT removing any information: preserve 100% of announcements, arguments, opinions, questions, answers, decisions, numbers, prices, dates, deadlines, handles, caveats, exceptions, and technical details.\n\
-      3. Prioritize informational completeness over brevity: if there are many distinct facts, cover all of them cleanly.\n\
-      4. Use Markdown tables whenever comparing options, prices, metrics, or schedules.\n\
-      5. Keep every URL, image URL, video URL, and reference INLINE right inside the exact bullet or sentence where it is discussed (e.g. [label](url) or the exact media URL on the line immediately following the point). NEVER create a 'Useful links', 'Resources', or 'Attachments' section at the end.\n\
-      6. Write the entire digest strictly in {} ({}, code {}).\n\n\
+      3. Keep wording crisp, direct, and information-dense (no fluff or verbose padding), while prioritizing informational completeness over brevity.\n\
+      4. Use Markdown tables ONLY for compact metric/price/score comparisons (<= 4 short columns without URLs). For timelines, detailed picks, or discussions with links/media, use clean structured bullets.\n\
+      5. Media attachments and embed images/videos in the transcript are tagged as [media:N] (for example [media:1]). ALWAYS reference them inline right where they are discussed using the exact [media:N] tag (e.g. `... [media:1] [media:2]`). Place normal web links inline as [descriptive label](exact_url). NEVER invent media IDs or URLs, and NEVER create a 'Useful links', 'Resources', or 'Attachments' section at the end.\n\
+      6. Completely ignore reaction GIFs (Tenor, Giphy, Klipy, .gif) and stickers.\n\
+      7. Write the entire digest strictly in {} ({}, code {}).\n\n\
       {UNIVERSAL_AI_RULES}",
       lang.en, lang.native, lang.code
    )

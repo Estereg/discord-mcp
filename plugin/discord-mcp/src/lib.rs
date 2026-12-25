@@ -15,22 +15,30 @@ use languages::{
    find_by_code,
 };
 use util::{
+   MediaItem,
+   canonical_media_key,
    collect_mention_ids,
    encode_base64,
+   expand_media_tokens,
    extract_links,
-   format_markdown_table,
+   extract_media_tokens,
+   format_compact_ascii_table,
    friendly_link_label,
    is_channel_blocked,
+   is_discord_media_url,
+   is_gif_url,
    is_loopback_url,
    is_table_separator_line,
-   media_preview_url,
-   normalize_url_key,
+   media_preview_spec,
+   parse_markdown_table,
    resolve_discord_syntax,
    sanitize_report_text,
    split_report_sections,
+   strip_gif_urls,
    strip_inline_markdown,
    truncate_utf8,
    url_encode,
+   url_path_ext,
 };
 
 use sunbird::plugin::{
@@ -93,6 +101,7 @@ use sunbird::plugin::{
       mount,
       notify,
       open_dialog,
+      open_image,
       open_url,
       toast,
    },
@@ -597,13 +606,13 @@ struct ReportModalState {
    _mounted:         Mounted,
    body:             String,
    sections:         Vec<(String, String)>,
-   media_dims:       Vec<(String, u32, u32)>,
+   media:            Vec<MediaItem>,
    selected_tab:     String,
    tabs_node:        Option<Node>,
    tab_entries:      Vec<SelectEntry>,
    content_col:      Node,
    content_children: Vec<Node>,
-   links:            Vec<String>,
+   links:            Vec<(String, bool)>,
    channel_id:       Option<String>,
 }
 
@@ -792,58 +801,249 @@ fn push_report_markup(root: &Node, children: &mut Vec<Node>, markdown: String) {
    }
 }
 
-fn push_contextual_media(
+#[derive(Clone, Default)]
+struct ResolvedEntities {
+   users:    Vec<(String, String)>,
+   channels: Vec<(String, String)>,
+   roles:    Vec<(String, String)>,
+   media:    Vec<MediaItem>,
+}
+
+impl ResolvedEntities {
+   fn to_json(&self) -> serde_json::Value {
+      serde_json::json!({
+         "users": self.users,
+         "channels": self.channels,
+         "roles": self.roles,
+         "media": self.media.iter().map(MediaItem::to_json).collect::<Vec<_>>(),
+      })
+   }
+
+   fn from_json(v: &serde_json::Value) -> Self {
+      let pairs = |key: &str| -> Vec<(String, String)> {
+         v.get(key)
+            .and_then(|a| a.as_array())
+            .map(|arr| {
+               arr.iter()
+                  .filter_map(|p| {
+                     let items = p.as_array()?;
+                     Some((items.first()?.as_str()?.to_owned(), items.get(1)?.as_str()?.to_owned()))
+                  })
+                  .collect()
+            })
+            .unwrap_or_default()
+      };
+      let media = v
+         .get("media")
+         .and_then(|a| a.as_array())
+         .map(|arr| arr.iter().filter_map(MediaItem::from_json).collect())
+         .unwrap_or_default();
+      Self {
+         users: pairs("users"),
+         channels: pairs("channels"),
+         roles: pairs("roles"),
+         media,
+      }
+   }
+}
+
+fn register_media_item(
+   media: &mut Vec<MediaItem>,
+   url: &str,
+   label_hint: Option<&str>,
+   width: u32,
+   height: u32,
+   is_video: bool,
+) -> Option<u32> {
+   if !is_discord_media_url(url) {
+      return None;
+   }
+   let key = canonical_media_key(url);
+   if let Some(existing) = media.iter_mut().find(|m| canonical_media_key(&m.url) == key) {
+      if existing.width == 0 && width > 0 {
+         existing.width = width;
+         existing.height = height;
+      }
+      return Some(existing.id);
+   }
+   let id = (media.len() as u32) + 1;
+   let clean_label = label_hint
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(|fname| {
+         let short = if fname.chars().count() > 36 {
+            let prefix: String = fname.chars().take(33).collect();
+            format!("{prefix}…")
+         } else {
+            fname.to_owned()
+         };
+         if is_video && !short.starts_with('▶') {
+            format!("▶ {short}")
+         } else {
+            short
+         }
+      })
+      .unwrap_or_else(|| friendly_link_label(url));
+   media.push(MediaItem {
+      id,
+      url: url.to_owned(),
+      label: clean_label,
+      width,
+      height,
+      is_video,
+   });
+   Some(id)
+}
+
+fn resolve_media_for_url(media: &[MediaItem], label_hint: &str, url: &str) -> MediaItem {
+   let key = canonical_media_key(url);
+   if let Some(found) = media.iter().find(|m| canonical_media_key(&m.url) == key) {
+      return found.clone();
+   }
+   let ext = url_path_ext(url);
+   let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
+   let label = if label_hint.is_empty()
+      || label_hint.starts_with("http://")
+      || label_hint.starts_with("https://")
+      || label_hint.len() > 44
+   {
+      friendly_link_label(url)
+   } else {
+      label_hint.to_owned()
+   };
+   MediaItem {
+      id: 0,
+      url: url.to_owned(),
+      label,
+      width: 0,
+      height: 0,
+      is_video,
+   }
+}
+
+fn push_media_gallery(
    root: &Node,
    children: &mut Vec<Node>,
-   links: &mut Vec<String>,
+   links: &mut Vec<(String, bool)>,
    seen_media: &mut Vec<String>,
-   media_dims: &[(String, u32, u32)],
-   label: String,
-   url: String,
-   always_button: bool,
+   items: &[MediaItem],
 ) {
-   let key = normalize_url_key(&url);
-   let orig_dims = media_dims
-      .iter()
-      .find(|(k, _, _)| k == &key)
-      .map(|&(_, w, h)| (w, h));
-   let preview = media_preview_url(&url, orig_dims);
-   if preview.is_none() && !always_button {
+   let mut unique: Vec<&MediaItem> = Vec::new();
+   for item in items {
+      let key = canonical_media_key(&item.url);
+      if seen_media.iter().any(|k| k == &key) {
+         continue;
+      }
+      seen_media.push(key);
+      unique.push(item);
+   }
+   if unique.is_empty() {
       return;
    }
-   if seen_media.iter().any(|existing| existing == &key) {
+
+   let (max_w, max_h) = if unique.len() == 1 {
+      (460, 260)
+   } else {
+      (230, 170)
+   };
+
+   // Render proportional previews in a wrapping horizontal row (exact aspect ratio -> zero overlap/gaps)
+   let mut preview_nodes = Vec::new();
+   for item in &unique {
+      let dims = (item.width > 0 && item.height > 0).then_some((item.width, item.height));
+      if let Some((preview_url, width, height, _)) = media_preview_spec(&item.url, dims, max_w, max_h) {
+         if let Ok(img) = Node::create(
+            Hook::ReportDialog.into(),
+            &Component::Image(Image {
+               url: preview_url,
+               width,
+               height,
+            }),
+         ) {
+            preview_nodes.push(img);
+         }
+      }
+   }
+   if preview_nodes.len() == 1 {
+      push_tracked(root, children, preview_nodes.remove(0));
+   } else if preview_nodes.len() > 1 {
+      if let Ok(row) = Node::create(
+         Hook::ReportDialog.into(),
+         &Component::Row(Stack {
+            gap: Space::Sm,
+            align: Align::End,
+            wrap: true,
+         }),
+      ) {
+         for img in preview_nodes {
+            row.insert(&img, None);
+         }
+         push_tracked(root, children, row);
+      }
+   }
+
+   // Compact action pill buttons below the previews to open images in Discord's fullscreen viewer or videos in browser
+   if let Ok(btn_row) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Xs,
+         align: Align::Center,
+         wrap: true,
+      }),
+   ) {
+      let mut added = 0usize;
+      for item in &unique {
+         if links.len() >= 512 {
+            break;
+         }
+         let idx = links.len() as u16;
+         let is_image = !item.is_video && is_discord_media_url(&item.url);
+         links.push((item.url.clone(), is_image));
+         if let Ok(btn) = Node::create(
+            Hook::ReportLink(idx).into(),
+            &Component::Button(Button {
+               label: item.label.clone(),
+               icon: Some(Icon::Mana(if item.is_video {
+                  "Play".to_owned()
+               } else {
+                  "BrowserLink".to_owned()
+               })),
+               style: ButtonStyle::Pill,
+               active: false,
+               disabled: false,
+            }),
+         ) {
+            btn_row.insert(&btn, None);
+            added += 1;
+         }
+      }
+      if added > 0 {
+         push_tracked(root, children, btn_row);
+      }
+   }
+}
+
+fn push_standalone_link_button(
+   root: &Node,
+   children: &mut Vec<Node>,
+   links: &mut Vec<(String, bool)>,
+   seen_media: &mut Vec<String>,
+   url: String,
+) {
+   let key = canonical_media_key(&url);
+   if seen_media.iter().any(|k| k == &key) || links.len() >= 512 {
       return;
    }
    seen_media.push(key);
-
-   if let Some((preview_url, width, height)) = preview {
-      if let Ok(img) = Node::create(
-         Hook::ReportDialog.into(),
-         &Component::Image(Image {
-            url: preview_url,
-            width,
-            height,
-         }),
-      ) {
-         push_tracked(root, children, img);
-      }
-   }
-   if links.len() >= 512 {
-      return;
-   }
    let idx = links.len() as u16;
-   let display_label = if label.starts_with("http://") || label.starts_with("https://") {
-      friendly_link_label(&label)
-   } else {
-      label
-   };
-   links.push(url);
+   let label = friendly_link_label(&url);
+   links.push((url, false));
    if let Ok(btn) = Node::create(
       Hook::ReportLink(idx).into(),
       &Component::Button(Button {
-         label: display_label,
+         label,
          icon: Some(Icon::Mana("BrowserLink".to_owned())),
-         style: ButtonStyle::Ghost,
+         style: ButtonStyle::Pill,
          active: false,
          disabled: false,
       }),
@@ -852,20 +1052,81 @@ fn push_contextual_media(
    }
 }
 
-#[derive(Default)]
-struct ResolvedEntities {
-   users:      Vec<(String, String)>,
-   channels:   Vec<(String, String)>,
-   roles:      Vec<(String, String)>,
-   media_dims: Vec<(String, u32, u32)>,
+fn collect_line_media(
+   raw_line: &str,
+   media: &[MediaItem],
+) -> (String, Vec<MediaItem>) {
+   let (cleaned, token_ids) = extract_media_tokens(raw_line);
+   let mut found = Vec::new();
+   for id in token_ids {
+      if let Some(item) = media.iter().find(|m| m.id == id) {
+         found.push(item.clone());
+      }
+   }
+   for (lbl, u) in extract_links(&cleaned) {
+      if is_discord_media_url(&u) {
+         found.push(resolve_media_for_url(media, &lbl, &u));
+      }
+   }
+   (cleaned, found)
+}
+
+fn render_table_into(
+   root: &Node,
+   children: &mut Vec<Node>,
+   table_lines: &[&str],
+   media: &[MediaItem],
+   links: &mut Vec<(String, bool)>,
+   seen_media: &mut Vec<String>,
+) {
+   let (headers, rows) = parse_markdown_table(table_lines);
+   if headers.is_empty() {
+      return;
+   }
+   if let Some(ascii) = format_compact_ascii_table(&headers, &rows) {
+      push_report_code(root, children, ascii, false);
+      return;
+   }
+   // Wide or link-rich table: render each row losslessly as rich native Discord Markup
+   // with contextual media previews directly under the row that references them.
+   for row in &rows {
+      let mut row_media = Vec::new();
+      let mut parts = Vec::new();
+      for (col_idx, header) in headers.iter().enumerate() {
+         let raw_val = row.get(col_idx).map(String::as_str).unwrap_or("").trim();
+         if raw_val.is_empty() || raw_val == "—" || raw_val == "-" {
+            continue;
+         }
+         let (clean_val, cell_media) = collect_line_media(raw_val, media);
+         row_media.extend(cell_media);
+         let val_trimmed = clean_val.trim();
+         if val_trimmed.is_empty() {
+            continue;
+         }
+         let clean_h = strip_inline_markdown(header);
+         if col_idx == 0 {
+            parts.push(format!("**{val_trimmed}**"));
+         } else if !clean_h.is_empty() {
+            parts.push(format!("**{clean_h}:** {val_trimmed}"));
+         } else {
+            parts.push(val_trimmed.to_owned());
+         }
+      }
+      if !parts.is_empty() {
+         push_report_markup(root, children, format!("• {}", parts.join(" · ")));
+      }
+      if !row_media.is_empty() {
+         push_media_gallery(root, children, links, seen_media, &row_media);
+      }
+   }
 }
 
 fn render_rich_markdown_into(
    root: &Node,
    children: &mut Vec<Node>,
    markdown: &str,
-   media_dims: &[(String, u32, u32)],
-   links: &mut Vec<String>,
+   media: &[MediaItem],
+   links: &mut Vec<(String, bool)>,
    seen_media: &mut Vec<String>,
 ) {
    let lines: Vec<&str> = markdown.lines().collect();
@@ -899,7 +1160,7 @@ fn render_rich_markdown_into(
             i += 1;
          }
          if i < lines.len() {
-            i += 1; // skip closing fence
+            i += 1;
          }
          let code = code_buf.trim_end().to_owned();
          if !code.is_empty() {
@@ -922,11 +1183,8 @@ fn render_rich_markdown_into(
             table_lines.push(lines[i]);
             i += 1;
          }
-         let formatted = format_markdown_table(&table_lines);
-         if !formatted.is_empty() {
-            push_report_code(root, children, formatted, false);
-            has_content = true;
-         }
+         render_table_into(root, children, &table_lines, media, links, seen_media);
+         has_content = true;
          continue;
       }
 
@@ -942,22 +1200,22 @@ fn render_rich_markdown_into(
          continue;
       }
 
-      // Standalone URL line -> contextual media preview or clickable link button right here
+      // Standalone URL line -> contextual media gallery or clean clickable button
       if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && !trimmed.contains(' ') {
          flush_markup(&mut markup_buf, &mut has_content, children);
          let url = trimmed
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '>'))
             .to_owned();
-         push_contextual_media(
-            root,
-            children,
-            links,
-            seen_media,
-            media_dims,
-            friendly_link_label(&url),
-            url,
-            true,
-         );
+         if is_gif_url(&url) {
+            i += 1;
+            continue;
+         }
+         if is_discord_media_url(&url) {
+            let item = resolve_media_for_url(media, "", &url);
+            push_media_gallery(root, children, links, seen_media, &[item]);
+         } else {
+            push_standalone_link_button(root, children, links, seen_media, url);
+         }
          has_content = true;
          i += 1;
          continue;
@@ -970,23 +1228,18 @@ fn render_rich_markdown_into(
          continue;
       }
 
-      // Check if this line references an inline image/video URL so we can place the preview
-      // immediately below this exact paragraph/bullet.
-      let line_media: Vec<(String, String)> = extract_links(trimmed)
-         .into_iter()
-         .filter(|(_, u)| media_preview_url(u, None).is_some())
-         .collect();
-
-      if !markup_buf.is_empty() {
-         markup_buf.push('\n');
+      let (cleaned_line, line_media) = collect_line_media(raw_line, media);
+      if !cleaned_line.trim().is_empty() {
+         if !markup_buf.is_empty() {
+            markup_buf.push('\n');
+         }
+         markup_buf.push_str(&cleaned_line);
       }
-      markup_buf.push_str(raw_line);
 
       if !line_media.is_empty() {
          flush_markup(&mut markup_buf, &mut has_content, children);
-         for (lbl, u) in line_media {
-            push_contextual_media(root, children, links, seen_media, media_dims, lbl, u, false);
-         }
+         push_media_gallery(root, children, links, seen_media, &line_media);
+         has_content = true;
       }
 
       i += 1;
@@ -998,9 +1251,9 @@ fn render_rich_markdown_into(
 fn populate_report_content(
    content_col: &Node,
    sections: &[(String, String)],
-   media_dims: &[(String, u32, u32)],
+   media: &[MediaItem],
    selected_tab: &str,
-   links: &mut Vec<String>,
+   links: &mut Vec<(String, bool)>,
    children: &mut Vec<Node>,
 ) {
    for child in children.drain(..) {
@@ -1019,14 +1272,14 @@ fn populate_report_content(
          if !sec_title.is_empty() {
             push_report_text(content_col, children, sec_title.clone(), TextStyle::Heading);
          }
-         render_rich_markdown_into(content_col, children, sec_body, media_dims, links, &mut seen_media);
+         render_rich_markdown_into(content_col, children, sec_body, media, links, &mut seen_media);
       }
    } else if let Ok(sec_idx) = selected_tab.parse::<usize>() {
       if let Some((sec_title, sec_body)) = sections.get(sec_idx) {
          if !sec_title.is_empty() {
             push_report_text(content_col, children, sec_title.clone(), TextStyle::Heading);
          }
-         render_rich_markdown_into(content_col, children, sec_body, media_dims, links, &mut seen_media);
+         render_rich_markdown_into(content_col, children, sec_body, media, links, &mut seen_media);
       }
    }
 }
@@ -1172,7 +1425,7 @@ fn open_report_dialog(
    populate_report_content(
       &content_col,
       &sections,
-      &entities.media_dims,
+      &entities.media,
       "all",
       &mut links,
       &mut content_children,
@@ -1241,7 +1494,7 @@ fn open_report_dialog(
             _mounted: mounted,
             body,
             sections,
-            media_dims: entities.media_dims.clone(),
+            media: entities.media.clone(),
             selected_tab: "all".to_owned(),
             tabs_node,
             tab_entries,
@@ -1377,13 +1630,13 @@ async fn fetch_channel_messages(
          })
          .unwrap_or("user")
          .to_owned();
-      let mut text = m
-         .get("content")
-         .and_then(|v| v.as_str())
-         .unwrap_or("")
-         .to_owned();
+      let mut text = strip_gif_urls(
+         m.get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+      );
 
-      // Embeds (skip GIF embeds; keep title, description, url, static image/thumbnail, fields)
+      // Embeds (skip GIF embeds; keep title, description, url, static image/thumbnail as [media:N], fields)
       if let Some(embeds) = m.get("embeds").and_then(|v| v.as_array()) {
          for e in embeds.iter().take(2) {
             if e.get("type").and_then(|v| v.as_str()) == Some("gifv") {
@@ -1391,6 +1644,9 @@ async fn fetch_channel_messages(
             }
             for k in ["title", "description", "url"] {
                if let Some(s) = e.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                  if k == "url" && is_gif_url(s) {
+                     continue;
+                  }
                   text.push(' ');
                   text.push_str(s);
                }
@@ -1403,18 +1659,10 @@ async fn fetch_channel_messages(
                      .filter(|s| !s.is_empty())
                      .or_else(|| obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
                   {
-                     let lower = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
-                     if !lower.ends_with(".gif") {
-                        if let (Some(w), Some(h)) = (
-                           obj.get("width").and_then(|v| v.as_u64()),
-                           obj.get("height").and_then(|v| v.as_u64()),
-                        ) {
-                           if w > 0 && h > 0 {
-                              entities.media_dims.push((normalize_url_key(u), w as u32, h as u32));
-                           }
-                        }
-                        text.push(' ');
-                        text.push_str(u);
+                     let w = obj.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                     let h = obj.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                     if let Some(mid) = register_media_item(&mut entities.media, u, None, w, h, false) {
+                        text.push_str(&format!(" [media:{mid}]"));
                      }
                   }
                }
@@ -1431,29 +1679,26 @@ async fn fetch_channel_messages(
          }
       }
 
-      // Attachments (images and videos only; skip GIFs)
+      // Attachments (images and videos as compact [media:N] tokens; skip GIFs)
       if let Some(atts) = m.get("attachments").and_then(|v| v.as_array()) {
-         for att in atts.iter().take(3) {
+         for att in atts.iter().take(4) {
             let ct = att.get("content_type").and_then(|v| v.as_str()).unwrap_or("");
             let fname = att.get("filename").and_then(|v| v.as_str()).unwrap_or("");
             let furl = att.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            if ct == "image/gif" || fname.to_ascii_lowercase().ends_with(".gif") {
+            if ct == "image/gif" || fname.to_ascii_lowercase().ends_with(".gif") || is_gif_url(furl) {
                continue;
             }
-            if !fname.is_empty() {
-               text.push_str(&format!(" [Attachment: {fname}]"));
-            }
             if !furl.is_empty() {
-               if let (Some(w), Some(h)) = (
-                  att.get("width").and_then(|v| v.as_u64()),
-                  att.get("height").and_then(|v| v.as_u64()),
-               ) {
-                  if w > 0 && h > 0 {
-                     entities.media_dims.push((normalize_url_key(furl), w as u32, h as u32));
-                  }
+               let ext = url_path_ext(furl);
+               let is_video = ct.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
+               let w = att.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+               let h = att.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+               let hint = (!fname.is_empty()).then_some(fname);
+               if let Some(mid) = register_media_item(&mut entities.media, furl, hint, w, h, is_video) {
+                  text.push_str(&format!(" [media:{mid}]"));
+               } else if !fname.is_empty() {
+                  text.push_str(&format!(" [{fname}]({furl})"));
                }
-               text.push(' ');
-               text.push_str(furl);
             }
          }
       }
@@ -1929,7 +2174,57 @@ fn refresh_digest_ui() {
    });
 }
 
-fn open_channel_digest_report(channel_id: &str) {
+async fn fetch_channel_media_catalog(channel_id: &str, limit: usize) -> Vec<MediaItem> {
+   let Ok(resp) = discord::get(format!("/channels/{channel_id}/messages?limit={limit}")).await else {
+      return Vec::new();
+   };
+   let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&resp.body) else {
+      return Vec::new();
+   };
+   let mut media = Vec::new();
+   for m in &list {
+      if let Some(embeds) = m.get("embeds").and_then(|v| v.as_array()) {
+         for e in embeds {
+            if e.get("type").and_then(|v| v.as_str()) == Some("gifv") {
+               continue;
+            }
+            for media_key in ["image", "thumbnail"] {
+               if let Some(obj) = e.get(media_key) {
+                  if let Some(u) = obj
+                     .get("proxy_url")
+                     .and_then(|v| v.as_str())
+                     .filter(|s| !s.is_empty())
+                     .or_else(|| obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                  {
+                     let w = obj.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                     let h = obj.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                     let _ = register_media_item(&mut media, u, None, w, h, false);
+                  }
+               }
+            }
+         }
+      }
+      if let Some(atts) = m.get("attachments").and_then(|v| v.as_array()) {
+         for att in atts {
+            let ct = att.get("content_type").and_then(|v| v.as_str()).unwrap_or("");
+            let fname = att.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+            let furl = att.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if ct == "image/gif" || fname.to_ascii_lowercase().ends_with(".gif") || furl.is_empty() {
+               continue;
+            }
+            let ext = url_path_ext(furl);
+            let is_video = ct.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
+            let w = att.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let h = att.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let hint = (!fname.is_empty()).then_some(fname);
+            let _ = register_media_item(&mut media, furl, hint, w, h, is_video);
+         }
+      }
+   }
+   media
+}
+
+async fn open_channel_digest_report(channel_id: &str) {
    let snapshot = DIGESTS.with_borrow_mut(|list| {
       let item = list.iter_mut().find(|d| d.channel_id == channel_id)?;
       if item.status != DigestStatus::Ready {
@@ -1944,16 +2239,27 @@ fn open_channel_digest_report(channel_id: &str) {
          prov.to_owned()
       };
       let body = item.result.clone().unwrap_or_default();
-      let entities = ResolvedEntities {
-         users: item.entities.users.clone(),
-         channels: item.entities.channels.clone(),
-         roles: item.entities.roles.clone(),
-         media_dims: item.entities.media_dims.clone(),
-      };
+      let entities = item.entities.clone();
       Some((title, sub, body, entities))
    });
 
-   if let Some((title, sub, body, entities)) = snapshot {
+   if let Some((title, sub, body, mut entities)) = snapshot {
+      // Lazily recover real image dimensions for older persisted digests saved without `entities`.
+      if entities.media.is_empty()
+         && (body.contains("cdn.discordapp.com")
+            || body.contains("media.discordapp.net")
+            || body.contains("images-ext-"))
+      {
+         let recovered = fetch_channel_media_catalog(channel_id, Options::load().digest_limit).await;
+         if !recovered.is_empty() {
+            entities.media = recovered.clone();
+            DIGESTS.with_borrow_mut(|list| {
+               if let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id) {
+                  item.entities.media = recovered;
+               }
+            });
+         }
+      }
       STATUS_MODAL.with_borrow_mut(|slot| *slot = None);
       CENTER_MODAL.with_borrow_mut(|slot| *slot = None);
       invalidate_channel_decoration(channel_id);
@@ -1981,7 +2287,6 @@ fn open_digest_status_dialog(channel_id: &str) {
       return;
    };
    if status == DigestStatus::Ready {
-      open_channel_digest_report(channel_id);
       return;
    }
 
@@ -2438,6 +2743,7 @@ async fn start_channel_digest(channel_id: String) {
       "guild_id": guild_id,
       "guild_name": guild_name,
       "message_count": kept,
+      "entities": entities.to_json(),
       "prompt": prompt,
       "original_content": transcript,
       "provider": opts.ai_provider.trim(),
@@ -2519,7 +2825,7 @@ async fn handle_channel_digest_trigger(channel_id: String) {
          open_digest_status_dialog(&channel_id);
       },
       Some(DigestStatus::Ready) => {
-         open_channel_digest_report(&channel_id);
+         open_channel_digest_report(&channel_id).await;
       },
       Some(DigestStatus::Error) => {
          open_digest_status_dialog(&channel_id);
@@ -2628,6 +2934,10 @@ async fn sync_digests_from_bridge() -> bool {
       let provider = task.get("provider").and_then(|v| v.as_str()).map(str::to_owned);
       let result = task.get("result").and_then(|v| v.as_str()).map(str::to_owned);
       let error = task.get("error").and_then(|v| v.as_str()).map(str::to_owned);
+      let entities = task
+         .get("entities")
+         .map(ResolvedEntities::from_json)
+         .unwrap_or_default();
 
       let seq = next_digest_gen();
       DIGESTS.with_borrow_mut(|list| {
@@ -2644,7 +2954,7 @@ async fn sync_digests_from_bridge() -> bool {
             provider,
             result,
             error,
-            entities: ResolvedEntities::default(),
+            entities,
             unseen: status == DigestStatus::Ready,
             reconnecting: false,
             offline_since: None,
@@ -2847,7 +3157,7 @@ async fn poll_digests_tick() {
       refresh_digest_ui();
    }
    if let Some(cid) = auto_open_channel {
-      open_channel_digest_report(&cid);
+      open_channel_digest_report(&cid).await;
    }
 }
 
@@ -3601,7 +3911,7 @@ impl Plugin for DiscordMcp {
                   populate_report_content(
                      &st.content_col,
                      &st.sections,
-                     &st.media_dims,
+                     &st.media,
                      &st.selected_tab,
                      &mut st.links,
                      &mut st.content_children,
@@ -3618,17 +3928,24 @@ impl Plugin for DiscordMcp {
          (Hook::ReportCopy, UiEvent::Press) => {
             REPORT_MODAL.with_borrow(|slot| {
                if let Some(st) = slot.as_ref() {
-                  copy(&st.body);
+                  let portable = expand_media_tokens(&st.body, &st.media);
+                  copy(&portable);
                   toast(t().btn_copy);
                }
             });
          },
          (Hook::ReportLink(idx), UiEvent::Press) => {
-            let url = REPORT_MODAL.with_borrow(|slot| {
+            let target = REPORT_MODAL.with_borrow(|slot| {
                slot.as_ref().and_then(|st| st.links.get(usize::from(idx)).cloned())
             });
-            if let Some(u) = url {
-               let _ = open_url(&u);
+            if let Some((u, is_image)) = target {
+               if is_image {
+                  if open_image(&u).is_err() {
+                     let _ = open_url(&u);
+                  }
+               } else {
+                  let _ = open_url(&u);
+               }
             }
          },
          (Hook::HeaderDigestBtn, UiEvent::Press) => {

@@ -72,6 +72,8 @@ struct AiTaskRecord {
     #[serde(default)]
     message_count: Option<usize>,
     #[serde(default)]
+    entities: Option<Value>,
+    #[serde(default)]
     original_content: String,
     #[serde(default)]
     prompt: String,
@@ -889,6 +891,7 @@ async fn post_ai_task(
         .get("message_count")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
+    let entities = body.get("entities").cloned().filter(|v| !v.is_null());
 
     let task_id = Uuid::new_v4().to_string();
     let now = now_ms();
@@ -908,6 +911,7 @@ async fn post_ai_task(
             .and_then(Value::as_str)
             .map(str::to_owned),
         message_count,
+        entities,
         original_content: original_content.clone(),
         prompt: prompt.clone(),
         label_suffix: label_suffix.clone(),
@@ -1962,6 +1966,7 @@ mod tests {
                 guild_name: Some("Test Guild".into()),
                 author_id: None,
                 message_count: Some(25),
+                entities: None,
                 original_content: String::new(),
                 prompt: "Summarize".into(),
                 label_suffix: String::new(),
