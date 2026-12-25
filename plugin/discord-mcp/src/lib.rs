@@ -22,6 +22,7 @@ use util::{
    is_channel_blocked,
    is_loopback_url,
    media_preview_url,
+   normalize_url_key,
    resolve_discord_syntax,
    split_bold_lead,
    strip_bare_urls,
@@ -584,6 +585,10 @@ fn push_report_text(root: &Node, value: String, style: TextStyle) {
 }
 
 fn push_report_link(root: &Node, links: &mut Vec<String>, label: String, url: String) {
+   let key = normalize_url_key(&url);
+   if links.iter().any(|existing| normalize_url_key(existing) == key) {
+      return;
+   }
    if let Some((preview_url, width, height)) = media_preview_url(&url) {
       if let Ok(img) = Node::create(
          Hook::ReportDialog.into(),
@@ -1108,9 +1113,12 @@ async fn fetch_channel_messages(
             for media_key in ["image", "thumbnail"] {
                if let Some(u) = e
                   .get(media_key)
-                  .and_then(|obj| obj.get("url"))
-                  .and_then(|v| v.as_str())
-                  .filter(|s| !s.is_empty())
+                  .and_then(|obj| {
+                     obj.get("proxy_url")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                  })
                {
                   text.push(' ');
                   text.push_str(u);

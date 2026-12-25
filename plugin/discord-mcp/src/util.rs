@@ -301,14 +301,28 @@ pub fn collect_mention_ids(input: &str) -> (Vec<String>, Vec<String>, Vec<String
    (user_ids, channel_ids, role_ids)
 }
 
+pub fn normalize_url_key(url: &str) -> String {
+   let trimmed = url.trim().trim_end_matches('/');
+   if let Some((scheme, rest)) = trimmed.split_once("://") {
+      match rest.split_once('/') {
+         Some((host, path)) => format!("{}://{}/{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), path),
+         None => format!("{}://{}", scheme.to_ascii_lowercase(), rest.to_ascii_lowercase()),
+      }
+   } else {
+      trimmed.to_ascii_lowercase()
+   }
+}
+
 /// Extract clickable `(label, url)` pairs from both `[label](https://...)` Markdown links
 /// and bare `http(s)://...` URLs without duplicates.
 pub fn extract_links(input: &str) -> Vec<(String, String)> {
    let mut out: Vec<(String, String)> = Vec::new();
+   let mut seen_keys: Vec<String> = Vec::new();
+   let mut remainder = String::with_capacity(input.len());
    let bytes = input.as_bytes();
    let mut i = 0;
 
-   // First pass: Markdown links [label](url)
+   // First pass: Markdown links [label](url), removing them from `remainder`
    while i < bytes.len() {
       if bytes[i] == b'[' {
          if let Some(close_br) = input[i + 1..].find("](") {
@@ -319,33 +333,40 @@ pub fn extract_links(input: &str) -> Vec<(String, String)> {
                let url = input[url_start..url_start + close_par].trim();
                if (url.starts_with("https://") || url.starts_with("http://"))
                   && !url.contains(char::is_whitespace)
-                  && !out.iter().any(|(_, u)| u == url)
                {
-                  let clean_label = if label.is_empty() {
-                     friendly_link_label(url)
-                  } else {
-                     label
-                  };
-                  out.push((clean_label, url.to_owned()));
+                  let key = normalize_url_key(url);
+                  if !seen_keys.iter().any(|k| k == &key) {
+                     seen_keys.push(key);
+                     let clean_label = if label.is_empty() {
+                        friendly_link_label(url)
+                     } else {
+                        label
+                     };
+                     out.push((clean_label, url.to_owned()));
+                  }
+                  remainder.push(' ');
+                  i = url_start + close_par + 1;
+                  continue;
                }
-               i = url_start + close_par + 1;
-               continue;
             }
          }
       }
       let ch = input[i..].chars().next().unwrap();
+      remainder.push(ch);
       i += ch.len_utf8();
    }
 
-   // Second pass: bare http(s):// URLs
-   for word in input.split_whitespace() {
+   // Second pass: bare http(s):// URLs from text outside Markdown links
+   for word in remainder.split_whitespace() {
       let candidate = word.trim_matches(|c: char| {
          matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '"' | '\'' | ',' | '.' | ';')
       });
-      if (candidate.starts_with("https://") || candidate.starts_with("http://"))
-         && !out.iter().any(|(_, u)| u == candidate)
-      {
-         out.push((friendly_link_label(candidate), candidate.to_owned()));
+      if candidate.starts_with("https://") || candidate.starts_with("http://") {
+         let key = normalize_url_key(candidate);
+         if !seen_keys.iter().any(|k| k == &key) {
+            seen_keys.push(key);
+            out.push((friendly_link_label(candidate), candidate.to_owned()));
+         }
       }
    }
    out
@@ -390,20 +411,28 @@ pub fn friendly_link_label(url: &str) -> String {
    }
 }
 
-/// Return an inline `Component::Image` preview `(url, width, height)` for image, GIF,
-/// sticker, or Discord video attachment URLs (via Discord's media proxy thumbnail).
+/// Return an inline `Component::Image` preview `(url, width, height)` ONLY for
+/// Discord CDN/proxy static images or Discord-proxied thumbnails.
+/// External `.gif` URLs (e.g. Tenor) are NOT passed to `Component::Image` because
+/// GPUI's `Img` loader cannot decode remote animated GIFs and would leave a blank box.
 pub fn media_preview_url(url: &str) -> Option<(String, u32, u32)> {
+   let is_discord_cdn = url.starts_with("https://cdn.discordapp.com/")
+      || url.starts_with("https://media.discordapp.net/")
+      || url.starts_with("https://images-ext-1.discordapp.net/")
+      || url.starts_with("https://images-ext-2.discordapp.net/");
+   if !is_discord_cdn {
+      return None;
+   }
    let ext = url_path_ext(url);
    let is_sticker = url.contains("/stickers/");
-   if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif") {
+   if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif") {
       if is_sticker {
          return Some((url.to_owned(), 128, 128));
       }
       return Some((url.to_owned(), 360, 200));
    }
-   if matches!(ext.as_str(), "mp4" | "mov" | "webm")
-      && (url.starts_with("https://cdn.discordapp.com/") || url.starts_with("https://media.discordapp.net/"))
-   {
+   // Discord media proxy can serve static WebP thumbnails for videos and GIFs on Discord CDN
+   if matches!(ext.as_str(), "mp4" | "mov" | "webm" | "gif") {
       let proxied = url.replacen("https://cdn.discordapp.com/", "https://media.discordapp.net/", 1);
       let sep = if proxied.contains('?') { '&' } else { '?' };
       return Some((format!("{proxied}{sep}format=webp&width=640&height=360"), 360, 200));
@@ -411,7 +440,8 @@ pub fn media_preview_url(url: &str) -> Option<(String, u32, u32)> {
    None
 }
 
-/// Strip bare `http(s)://...` URLs from display text when they are already rendered as buttons.
+/// Strip bare `http(s)://...` URLs and orphan separators from display text when links
+/// are already rendered as clickable buttons.
 pub fn strip_bare_urls(input: &str) -> String {
    let mut kept = Vec::new();
    for word in input.split_whitespace() {
@@ -426,7 +456,7 @@ pub fn strip_bare_urls(input: &str) -> String {
    kept
       .join(" ")
       .trim()
-      .trim_end_matches(':')
+      .trim_matches(|c: char| matches!(c, '|' | ':' | '·' | '—' | '–' | '-'))
       .trim()
       .to_owned()
 }
@@ -644,5 +674,12 @@ mod tests {
          strip_bare_urls("Video del sorteo (2026-02-16): https://cdn.discordapp.com/attachments/1/2/a.mp4?ex=1"),
          "Video del sorteo (2026-02-16)"
       );
+      // Duplicate URLs (with/without trailing slash or inside Markdown link) must deduplicate
+      let dedup = extract_links("https://axiom.trade/ | [axiom.trade](https://axiom.trade)");
+      assert_eq!(dedup.len(), 1);
+      // External Tenor GIFs should not produce blank Component::Image previews
+      assert!(media_preview_url("https://media.tenor.com/abc/8fY4ql0rcw.gif").is_none());
+      // Orphan separators cleaned up
+      assert_eq!(strip_bare_urls("| vista previa |"), "vista previa");
    }
 }
