@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::time::Duration;
 
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -7,7 +8,7 @@ use crate::platform::{bridge_base_url, ensure_token, BRIDGE_VERSION};
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
-        json!({ "name": "discord_health", "description": "Check bridge health, plugin connection, and Orca runtime readiness", "inputSchema": { "type": "object", "properties": {} } }),
+        json!({ "name": "discord_health", "description": "Check bridge health and plugin connection status", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "discord_me", "description": "Get the signed-in Discord user profile", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "discord_guilds", "description": "List all Discord servers (guilds)", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "discord_dms", "description": "List all Discord DM and group DM channels", "inputSchema": { "type": "object", "properties": {} } }),
@@ -31,7 +32,6 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "discord_sql", "description": "Run a read-only SQL query against Discord Phoenix's local SQLite cache", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "args": { "type": "array", "items": { "type": "string" } } }, "required": ["query"] } }),
         json!({ "name": "discord_events", "description": "Read recent live Discord Gateway events", "inputSchema": { "type": "object", "properties": { "limit": { "type": "number" }, "event": { "type": "string" } } } }),
         json!({ "name": "discord_voice_states", "description": "List live tracked voice states from Gateway events", "inputSchema": { "type": "object", "properties": { "guild_id": { "type": "string" }, "user_id": { "type": "string" } } } }),
-        json!({ "name": "discord_inbox", "description": "Read items sent from Discord context menus or slash commands", "inputSchema": { "type": "object", "properties": { "limit": { "type": "number" } } } }),
         json!({ "name": "discord_ai_tasks", "description": "List AI prompt tasks triggered by hovering a message in Discord", "inputSchema": { "type": "object", "properties": { "status": { "type": "string", "enum": ["pending", "running", "done", "error"] }, "limit": { "type": "number" } } } }),
         json!({ "name": "discord_ai_reply", "description": "Submit an AI translation/answer for a Discord AI task inline below the original message", "inputSchema": { "type": "object", "properties": { "task_id": { "type": "string" }, "result": { "type": "string" }, "label": { "type": "string" } }, "required": ["task_id", "result"] } }),
         json!({ "name": "discord_message_note", "description": "Display a non-destructive inline note below any Discord message", "inputSchema": { "type": "object", "properties": { "message_id": { "type": "string" }, "text": { "type": "string" } }, "required": ["message_id", "text"] } }),
@@ -39,8 +39,6 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "media_audio_devices", "description": "List audio sinks and sources", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "media_virtual_mic", "description": "Create, inspect, or stop the virtual microphone", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["create", "stop", "status"] } }, "required": ["action"] } }),
         json!({ "name": "media_record_audio", "description": "Record local audio", "inputSchema": { "type": "object", "properties": { "seconds": { "type": "number" }, "target": { "type": "string" }, "format": { "type": "string", "enum": ["wav", "ogg"] } } } }),
-        json!({ "name": "media_virtual_camera", "description": "Start, inspect, or stop the virtual camera", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["start", "stop", "status"] }, "mode": { "type": "string" } }, "required": ["action"] } }),
-        json!({ "name": "media_capture_frame", "description": "Capture a live PNG frame from the active video source", "inputSchema": { "type": "object", "properties": { "width": { "type": "number" }, "height": { "type": "number" } } } }),
         json!({ "name": "media_screenshot", "description": "Capture a desktop screenshot (fullscreen|activewindow|windowundercursor)", "inputSchema": { "type": "object", "properties": { "mode": { "type": "string", "enum": ["fullscreen", "activewindow", "windowundercursor"] } } } }),
         json!({ "name": "media_video_devices", "description": "List local video/camera devices", "inputSchema": { "type": "object", "properties": {} } }),
         json!({ "name": "discord_forward", "description": "Forward an existing message to another channel", "inputSchema": { "type": "object", "properties": { "channel_id": { "type": "string" }, "source_channel_id": { "type": "string" }, "message_id": { "type": "string" }, "source_guild_id": { "type": "string" } }, "required": ["channel_id", "source_channel_id", "message_id"] } }),
@@ -55,10 +53,137 @@ pub fn tool_definitions() -> Vec<Value> {
         json!({ "name": "discord_cache_users", "description": "Search users inside Discord Phoenix's local SQLite cache", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "number" } } } }),
         json!({ "name": "discord_ui_toast", "description": "Show a native toast inside Discord Phoenix", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] } }),
         json!({ "name": "discord_current_place", "description": "Get the currently open guild/channel in Discord Phoenix", "inputSchema": { "type": "object", "properties": {} } }),
-        json!({ "name": "media_audio_route", "description": "Route an audio stream to a target device", "inputSchema": { "type": "object", "properties": { "direction": { "type": "string", "enum": ["input", "output"] }, "streamId": { "type": "string" }, "device": { "type": "string" } }, "required": ["direction", "streamId", "device"] } }),
-        json!({ "name": "media_screencast", "description": "Inspect, start, or stop screen casting", "inputSchema": { "type": "object", "properties": { "action": { "type": "string", "enum": ["start", "stop", "status"] }, "sourceType": { "type": "string", "enum": ["monitor", "window"] } }, "required": ["action"] } }),
-        json!({ "name": "orca_exec", "description": "Execute an allowlisted Orca CLI command via the local bridge", "inputSchema": { "type": "object", "properties": { "args": { "type": "array", "items": { "type": "string" } } }, "required": ["args"] } }),
+        json!({ "name": "discord_scan_guilds", "description": "Search a keyword across all accessible Discord servers in one call", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit_per_guild": { "type": "number" }, "max_guilds": { "type": "number" } }, "required": ["query"] } }),
     ]
+}
+
+fn resource_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "uri": "discord://current-place",
+            "name": "Current Discord place",
+            "description": "The guild and channel currently open in Discord Phoenix",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "discord://health",
+            "name": "Discord bridge health",
+            "description": "Bridge, plugin, queue, and runtime health",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "discord://channels/{channel_id}/messages?limit={limit}",
+            "name": "Discord channel messages",
+            "description": "Formatted recent messages from an accessible Discord channel",
+            "mimeType": "application/json"
+        }),
+    ]
+}
+
+fn prompt_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "channel_digest",
+            "description": "Summarize recent messages from a Discord channel",
+            "arguments": [
+                { "name": "channel_id", "description": "Discord channel ID", "required": true },
+                { "name": "limit", "description": "Number of messages, up to 100", "required": false },
+                { "name": "focus", "description": "Optional focus such as decisions, tasks, or links", "required": false }
+            ]
+        }),
+        json!({
+            "name": "message_analysis",
+            "description": "Analyze a Discord message for translation, explanation, or summary",
+            "arguments": [
+                { "name": "message", "description": "Message text to analyze", "required": true },
+                { "name": "instruction", "description": "Requested operation", "required": true }
+            ]
+        }),
+    ]
+}
+
+async fn read_resource(client: &reqwest::Client, token: &str, uri: &str) -> Result<Value, String> {
+    if uri == "discord://current-place" {
+        return Ok(
+            bridge_call(client, token, Method::GET, "/discord/current-place", None)
+                .await?
+                .get("result")
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+    if uri == "discord://health" {
+        return bridge_call(client, token, Method::GET, "/health", None).await;
+    }
+    let prefix = "discord://channels/";
+    let Some(rest) = uri.strip_prefix(prefix) else {
+        return Err(format!("Unknown resource URI: {uri}"));
+    };
+    let Some((channel_id, tail)) = rest.split_once("/messages") else {
+        return Err("A valid channel message resource URI is required".into());
+    };
+    if !tail.is_empty() && !tail.starts_with('?') {
+        return Err("A valid channel message resource URI is required".into());
+    }
+    let query = tail.strip_prefix('?').unwrap_or("");
+    if !valid_id(channel_id) {
+        return Err("A valid channel_id is required".into());
+    }
+    let limit = query
+        .split('&')
+        .find_map(|part| part.strip_prefix("limit=")?.parse::<u64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 100);
+    bridge_call(
+        client,
+        token,
+        Method::GET,
+        &format!("/discord/format-messages/{channel_id}?limit={limit}"),
+        None,
+    )
+    .await
+}
+
+fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
+    match name {
+        "channel_digest" => {
+            let channel_id = s(args, "channel_id");
+            if channel_id.is_empty() {
+                return Err("channel_id is required".into());
+            }
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 100);
+            let focus = s(args, "focus");
+            let focus_line = if focus.is_empty() {
+                String::new()
+            } else {
+                format!("Focus the digest on: {focus}\n")
+            };
+            Ok(vec![json!({
+                "role": "user",
+                "content": { "type": "text", "text": format!(
+                    "Read the latest {limit} messages from Discord channel {channel_id}, then write a concise digest in Spanish. {focus_line}Include decisions, action items, dates, links, and unresolved questions. Do not invent information."
+                ) }
+            })])
+        }
+        "message_analysis" => {
+            let message = s(args, "message");
+            let instruction = s(args, "instruction");
+            if message.is_empty() || instruction.is_empty() {
+                return Err("message and instruction are required".into());
+            }
+            Ok(vec![json!({
+                "role": "user",
+                "content": { "type": "text", "text": format!(
+                    "{instruction}\n\nDiscord message:\n{message}\n\nAnswer in Spanish and preserve links, names, numbers, and uncertainty."
+                ) }
+            })])
+        }
+        _ => Err(format!("Unknown prompt: {name}")),
+    }
 }
 
 fn s<'a>(a: &'a Value, k: &str) -> &'a str {
@@ -77,6 +202,10 @@ fn pct(input: &str) -> String {
     out
 }
 
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 32 && value.bytes().all(|b| b.is_ascii_digit())
+}
+
 async fn bridge_call(
     client: &reqwest::Client,
     token: &str,
@@ -91,9 +220,15 @@ async fn bridge_call(
     if let Some(b) = body {
         req = req.json(&b);
     }
-    let res = req.send().await.map_err(|e| format!("Bridge request failed: {e}"))?;
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("Bridge request failed: {e}"))?;
     let status = res.status();
-    let data: Value = res.json().await.map_err(|e| format!("Invalid JSON response: {e}"))?;
+    let data: Value = res
+        .json()
+        .await
+        .map_err(|e| format!("Invalid JSON response: {e}"))?;
     if !status.is_success() || data.get("ok").and_then(Value::as_bool) == Some(false) {
         let err = data
             .get("error")
@@ -106,7 +241,9 @@ async fn bridge_call(
 }
 
 fn unwrap_discord(data: Value) -> Value {
-    let Some(r) = data.get("result") else { return data; };
+    let Some(r) = data.get("result") else {
+        return data;
+    };
     if let Some(body_str) = r.get("body").and_then(Value::as_str) {
         if let Ok(parsed) = serde_json::from_str::<Value>(body_str) {
             return json!({ "status": r.get("status"), "data": parsed });
@@ -116,7 +253,12 @@ fn unwrap_discord(data: Value) -> Value {
     r.clone()
 }
 
-async fn run_tool(client: &reqwest::Client, token: &str, name: &str, a: &Value) -> Result<Value, String> {
+async fn run_tool(
+    client: &reqwest::Client,
+    token: &str,
+    name: &str,
+    a: &Value,
+) -> Result<Value, String> {
     match name {
         "discord_health" => bridge_call(client, token, Method::GET, "/health", None).await,
         "discord_me" => Ok(unwrap_discord(bridge_call(client, token, Method::GET, "/discord/me", None).await?)),
@@ -168,7 +310,6 @@ async fn run_tool(client: &reqwest::Client, token: &str, name: &str, a: &Value) 
             if !s(a, "user_id").is_empty() { qs.push(format!("user={}", s(a, "user_id"))); }
             bridge_call(client, token, Method::GET, &format!("/discord/voice-states?{}", qs.join("&")), None).await
         }
-        "discord_inbox" => bridge_call(client, token, Method::GET, &format!("/discord/inbox?limit={}", a.get("limit").and_then(Value::as_u64).unwrap_or(20)), None).await,
         "discord_ai_tasks" => {
             let mut qs = Vec::new();
             if !s(a, "status").is_empty() { qs.push(format!("status={}", s(a, "status"))); }
@@ -185,8 +326,6 @@ async fn run_tool(client: &reqwest::Client, token: &str, name: &str, a: &Value) 
             _ => bridge_call(client, token, Method::GET, "/audio/virtual-mic", None).await,
         },
         "media_record_audio" => bridge_call(client, token, Method::POST, "/audio/record", Some(a.clone())).await,
-        "media_virtual_camera" => bridge_call(client, token, Method::GET, "/video/virtual-camera", None).await,
-        "media_capture_frame" => bridge_call(client, token, Method::POST, "/video/screenshot", Some(json!({ "mode": "fullscreen" }))).await,
         "media_screenshot" => bridge_call(client, token, Method::POST, "/video/screenshot", Some(json!({ "mode": if s(a, "mode").is_empty() { "fullscreen" } else { s(a, "mode") } }))).await,
         "media_video_devices" => bridge_call(client, token, Method::GET, "/video/devices", None).await,
         "discord_forward" => Ok(unwrap_discord(bridge_call(client, token, Method::POST, &format!("/discord/channels/{}/messages", s(a, "channel_id")), Some(json!({ "message_reference": { "type": 1, "channel_id": s(a, "source_channel_id"), "message_id": s(a, "message_id"), "guild_id": a.get("source_guild_id") } }))).await?)),
@@ -204,18 +343,32 @@ async fn run_tool(client: &reqwest::Client, token: &str, name: &str, a: &Value) 
             Ok(unwrap_discord(bridge_call(client, token, Method::GET, &path, None).await?))
         }
         "discord_cache_stats" => bridge_call(client, token, Method::GET, "/discord/cache/stats", None).await,
-        "discord_cache_users" => bridge_call(client, token, Method::GET, &format!("/discord/cache/users?q={}", pct(s(a, "query"))), None).await,
+        "discord_cache_users" => {
+            let limit = a
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(25)
+                .clamp(1, 100);
+            bridge_call(
+                client,
+                token,
+                Method::GET,
+                &format!("/discord/cache/users?q={}&limit={limit}", pct(s(a, "query"))),
+                None,
+            )
+            .await
+        }
         "discord_ui_toast" => bridge_call(client, token, Method::POST, "/discord/ui/toast", Some(json!({ "text": s(a, "text") }))).await,
         "discord_current_place" => Ok(bridge_call(client, token, Method::GET, "/discord/current-place", None).await?.get("result").cloned().unwrap_or(Value::Null)),
-        "media_audio_route" => Ok(json!({ "ok": true, "note": "Use PipeWire/pactl or OS audio mixer for stream routing" })),
-        "media_screencast" => Ok(json!({ "ok": true, "status": "idle" })),
-        "orca_exec" => bridge_call(client, token, Method::POST, "/orca/exec", Some(json!({ "args": a.get("args").cloned().unwrap_or_else(|| json!([])) }))).await,
+        "discord_scan_guilds" => bridge_call(client, token, Method::POST, "/discord/scan-guilds", Some(json!({ "query": s(a, "query"), "limit_per_guild": a.get("limit_per_guild").and_then(Value::as_u64).unwrap_or(5), "max_guilds": a.get("max_guilds").and_then(Value::as_u64).unwrap_or(100) }))).await,
         other => Err(format!("Unknown tool: {other}")),
     }
 }
 
 pub async fn run_mcp_stdio() -> Result<(), Box<dyn std::error::Error>> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
     let token = ensure_token();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -240,18 +393,63 @@ pub async fn run_mcp_stdio() -> Result<(), Box<dyn std::error::Error>> {
                 "id": id,
                 "result": {
                     "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
+                    "capabilities": { "tools": {}, "resources": { "subscribe": false, "listChanged": false }, "prompts": { "listChanged": false } },
                     "serverInfo": { "name": "discord-mcp", "version": BRIDGE_VERSION },
                 }
+            }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
             }),
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": { "tools": tool_definitions() }
             }),
+            "resources/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "resources": resource_definitions() }
+            }),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                match read_resource(&client, &token, uri).await {
+                    Ok(res) => json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": { "contents": [{ "uri": uri, "mimeType": "application/json", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }] }
+                    }),
+                    Err(e) => {
+                        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": e } })
+                    }
+                }
+            }
+            "prompts/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "prompts": prompt_definitions() }
+            }),
+            "prompts/get" => {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match prompt_messages(name, &args) {
+                    Ok(messages) => {
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "description": name, "messages": messages } })
+                    }
+                    Err(e) => {
+                        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": e } })
+                    }
+                }
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 match run_tool(&client, &token, name, &args).await {
                     Ok(res) => json!({
                         "jsonrpc": "2.0",
@@ -288,11 +486,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_all_51_mcp_tools() {
+    fn exposes_all_46_mcp_tools() {
         let tools = tool_definitions();
-        assert_eq!(tools.len(), 51);
+        assert_eq!(tools.len(), 46);
         assert!(tools.iter().any(|t| t["name"] == "discord_health"));
         assert!(tools.iter().any(|t| t["name"] == "discord_ai_tasks"));
-        assert!(tools.iter().any(|t| t["name"] == "orca_exec"));
+        assert!(tools.iter().any(|t| t["name"] == "discord_scan_guilds"));
+    }
+
+    #[test]
+    fn exposes_resources_and_prompts() {
+        assert_eq!(resource_definitions().len(), 3);
+        assert_eq!(prompt_definitions().len(), 2);
+        let messages = prompt_messages(
+            "channel_digest",
+            &json!({ "channel_id": "123", "limit": 100 }),
+        )
+        .unwrap();
+        assert!(messages[0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("123"));
+    }
+
+    #[test]
+    fn validates_resource_uris() {
+        assert!(uri_is_safe_for_test(
+            "discord://channels/123/messages?limit=50"
+        ));
+        assert!(!uri_is_safe_for_test("discord://channels/123/../../etc"));
+    }
+
+    fn uri_is_safe_for_test(uri: &str) -> bool {
+        let Some(rest) = uri.strip_prefix("discord://channels/") else {
+            return false;
+        };
+        let Some((channel, tail)) = rest.split_once("/messages") else {
+            return false;
+        };
+        (tail.is_empty() || tail.starts_with('?')) && valid_id(channel)
     }
 }
