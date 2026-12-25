@@ -10,7 +10,7 @@ Rust WASM plugin connecting Discord Phoenix (via Sunbird's `sunbird:plugin@0.1.0
 
 ## Features
 
-- Native Discord Settings page with a searchable Language picker (36 native UI language packs and 178 living languages for AI output), provider selector (18 built-in adapters plus `Auto` and `Custom`), model override, channel digest message limit (25, 50, or 100), excluded channel IDs for channel summaries, individual hover button switches, Custom Executable modal, Connection modal, live Bridge Status dialog, and Gateway sync toggle.
+- Native Discord Settings page localized in **36 UI language packs** with a searchable Language picker (**178 living languages** for AI output), provider selector (18 built-in adapters plus `Auto` and `Custom`), model override, channel digest message limit (25, 50, or 100), excluded channel IDs enforced across both Channel Digest and message AI actions, individual hover button switches, Custom Executable modal, validated loopback Bridge URL, masked Bridge Token (`settings::Kind::Secret`), live Bridge Status dialog, and Gateway sync toggle.
 - One-click hover actions on other users' messages (`Translate`, `Summarize`, `Ask AI`) and message context menu (`AI`) rendering non-destructive Markdown blockquotes inline below the original message.
 - One-click channel context menu action (**AI: Channel Digest**) that summarizes up to 100 recent messages into a copyable native dialog. Works in read-only channels with no slash commands.
 - Internal AI prompts remain strictly in English while instructing the selected AI provider to respond in the globally configured language.
@@ -18,6 +18,6 @@ Rust WASM plugin connecting Discord Phoenix (via Sunbird's `sunbird:plugin@0.1.0
 
 ## Security
 
-- Rejects any non-loopback `bridge_url`, including authority-spoofed URLs.
-- Stores `bridge_token` in Sunbird plugin storage and sends it via `Authorization: Bearer`.
+- Rejects any non-loopback `bridge_url`, including authority-spoofed URLs, and reverts invalid URLs immediately in Settings.
+- Stores `bridge_token` in Sunbird's masked `Secret` setting (scrubbed from plugin logs, with automatic migration from legacy plugin storage) and sends it via `Authorization: Bearer`.
 - Never reads or exports Discord authentication tokens, cookies, or `/auth/*` endpoints.
