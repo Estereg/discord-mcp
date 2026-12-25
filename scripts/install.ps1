@@ -9,7 +9,7 @@ $ExeTarget = Join-Path $BinDir "discord-mcp.exe"
 Write-Host "Building discord-mcp (Rust release)..." -ForegroundColor Cyan
 Push-Location $HostCrate
 try {
-    cargo build --release
+    cargo build --release --locked
 } finally {
     Pop-Location
 }
