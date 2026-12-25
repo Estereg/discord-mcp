@@ -25,7 +25,7 @@ async fn main() -> ExitCode {
             println!();
             println!("Usage:");
             println!("  discord-mcp bridge          Run the localhost HTTP/SSE bridge (default)");
-            println!("  discord-mcp mcp             Run the 51-tool stdio JSON-RPC 2.0 MCP server");
+            println!("  discord-mcp mcp             Run the stdio JSON-RPC 2.0 MCP server");
             println!("  discord-mcp cli <cmd>       Run a CLI command against the local bridge");
             println!("  discord-mcp --version       Show version");
             Ok(())

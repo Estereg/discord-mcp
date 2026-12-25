@@ -137,7 +137,6 @@ name = "discord-mcp-host"
 version = "1.0.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
  "futures-util",
  "rand 0.8.8",
  "reqwest",

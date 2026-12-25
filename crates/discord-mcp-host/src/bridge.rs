@@ -1,10 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderValue, Method, Request, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -12,13 +14,12 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
-use base64::Engine;
 use futures_util::stream::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::process::Command;
-use tokio::sync::{broadcast, oneshot, Mutex, Notify};
+use tokio::sync::{broadcast, oneshot, Mutex, Notify, Semaphore};
 use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
@@ -26,90 +27,18 @@ use crate::ai_runner::{
     list_installed_providers, load_ai_config, run_ai_task, save_ai_config, AiConfig,
 };
 use crate::platform::{
-    allowed_user_dirs, audio_dir, bridge_port, ensure_token, is_snowflake, orca_bin,
-    platform_capabilities, validate_path_inside, video_dir, BRIDGE_VERSION, HOST,
+    allowed_user_dirs, audio_dir, bridge_port, ensure_token, is_snowflake, platform_capabilities,
+    validate_path_inside, video_dir, BRIDGE_VERSION, HOST,
 };
 
 const MAX_EVENTS: usize = 500;
-const MAX_INBOX: usize = 200;
 const MAX_AI_TASKS: usize = 100;
-
-const ALLOWED_ORCA_PREFIXES: &[&[&str]] = &[
-    &["status"],
-    &["diagnostics", "memory"],
-    &["agent", "installed"],
-    &["agent", "models"],
-    &["agent", "list"],
-    &["agent", "show"],
-    &["agent", "read"],
-    &["agent", "send"],
-    &["agent", "wait"],
-    &["agent", "launch"],
-    &["agent", "hooks", "status"],
-    &["search"],
-    &["worktree", "list"],
-    &["worktree", "current"],
-    &["worktree", "show"],
-    &["worktree", "ps"],
-    &["worktree", "activate"],
-    &["worktree", "create"],
-    &["repo", "list"],
-    &["repo", "show"],
-    &["repo", "search-refs"],
-    &["project", "list"],
-    &["project", "setups"],
-    &["terminal", "list"],
-    &["terminal", "show"],
-    &["terminal", "read"],
-    &["terminal", "create"],
-    &["terminal", "send"],
-    &["terminal", "rename"],
-    &["terminal", "switch"],
-    &["orchestration", "run-list"],
-    &["orchestration", "run-current"],
-    &["orchestration", "run-show"],
-    &["orchestration", "run-create"],
-    &["orchestration", "task-list"],
-    &["orchestration", "task-create"],
-    &["orchestration", "task-update"],
-    &["orchestration", "worker-list"],
-    &["orchestration", "worker-show"],
-    &["orchestration", "worker-read"],
-    &["orchestration", "inbox"],
-    &["orchestration", "gate-list"],
-    &["orchestration", "check"],
-    &["automations", "list"],
-    &["automations", "show"],
-    &["automations", "runs"],
-    &["file", "diff"],
-    &["file", "open-changed"],
-    &["bot", "list"],
-    &["bot", "chats"],
-    &["bot", "asks"],
-    &["bot", "tools"],
-    &["bot", "connectors"],
-    &["skills", "installed"],
-    &["skills", "list"],
-    &["skills", "get"],
-    &["artifacts", "list"],
-    &["reference", "list"],
-    &["reference", "find"],
-    &["host", "list"],
-    &["environment", "list"],
-    &["environment", "show"],
-    &["environment", "status"],
-    &["mcp", "list"],
-    &["plugin", "list"],
-    &["account", "list"],
-    &["ports"],
-    &["speech", "openai-key", "status"],
-    &["computer", "capabilities"],
-    &["computer", "list-apps"],
-    &["computer", "list-windows"],
-    &["window", "list"],
-    &["tab", "list"],
-    &["tab", "current"],
-];
+const MAX_OUTBOX: usize = 200;
+const MAX_RPC_QUEUE: usize = 200;
+const MAX_AI_CONCURRENCY: usize = 4;
+const MAX_UPLOAD_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+const MAX_AI_TEXT_BYTES: usize = 256 * 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -150,12 +79,10 @@ struct BridgeInner {
     rpc_queue: VecDeque<RpcRequestItem>,
     rpc_waiters: HashMap<String, oneshot::Sender<Value>>,
     events: VecDeque<Value>,
-    inbox: VecDeque<Value>,
     voice_states: HashMap<String, Value>,
     ai_tasks: VecDeque<AiTaskRecord>,
     plugin_last_poll: Option<Instant>,
     virtual_mic_id: Option<String>,
-    virtual_cam_pid: Option<u32>,
 }
 
 pub struct AppState {
@@ -165,6 +92,7 @@ pub struct AppState {
     outbox_notify: Notify,
     rpc_notify: Notify,
     events_tx: broadcast::Sender<String>,
+    ai_slots: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -177,6 +105,7 @@ impl AppState {
             outbox_notify: Notify::new(),
             rpc_notify: Notify::new(),
             events_tx,
+            ai_slots: Arc::new(Semaphore::new(MAX_AI_CONCURRENCY)),
         })
     }
 
@@ -191,6 +120,12 @@ impl AppState {
         let (tx, rx) = oneshot::channel();
         {
             let mut inner = self.inner.lock().await;
+            if inner.rpc_queue.len() >= MAX_RPC_QUEUE {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({ "ok": false, "error": "RPC queue is full" }),
+                ));
+            }
             inner.rpc_waiters.insert(id.clone(), tx);
             inner.rpc_queue.push_back(RpcRequestItem {
                 id: id.clone(),
@@ -210,6 +145,7 @@ impl AppState {
             Err(_) => {
                 let mut inner = self.inner.lock().await;
                 inner.rpc_waiters.remove(&id);
+                inner.rpc_queue.retain(|item| item.id != id);
                 Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     json!({ "ok": false, "error": "Timed out waiting for Discord Phoenix plugin RPC response" }),
@@ -220,11 +156,7 @@ impl AppState {
 }
 
 fn format_ai_note_markdown(label: &str, text: &str) -> String {
-    let lines: Vec<String> = text
-        .trim()
-        .lines()
-        .map(|l| format!("> {l}"))
-        .collect();
+    let lines: Vec<String> = text.trim().lines().map(|l| format!("> {l}")).collect();
     if lines.is_empty() {
         format!("> **[{label}]**")
     } else {
@@ -234,7 +166,7 @@ fn format_ai_note_markdown(label: &str, text: &str) -> String {
 
 async fn run_cmd(bin: &str, args: &[&str], timeout_ms: u64) -> Result<(String, String), String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args);
+    cmd.args(args).kill_on_drop(true).stdin(Stdio::null());
     let fut = cmd.output();
     let out = tokio::time::timeout(Duration::from_millis(timeout_ms), fut)
         .await
@@ -253,29 +185,13 @@ async fn run_cmd(bin: &str, args: &[&str], timeout_ms: u64) -> Result<(String, S
     }
 }
 
-async fn run_orca(args: &[String], timeout_ms: u64) -> Result<(String, String), String> {
-    let bin = orca_bin();
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_cmd(&bin, &refs, timeout_ms).await
-}
-
-fn is_allowed_orca_args(args: &[String]) -> bool {
-    if args.is_empty() || args.len() > 32 {
-        return false;
-    }
-    if !args.iter().all(|a| a.len() <= 4096 && !a.contains('\0')) {
-        return false;
-    }
-    ALLOWED_ORCA_PREFIXES.iter().any(|prefix| {
-        args.len() >= prefix.len()
-            && prefix.iter().enumerate().all(|(i, tok)| args[i] == *tok)
-    })
-}
-
 async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     res
@@ -308,10 +224,6 @@ async fn auth_middleware(
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let orca_status = match run_orca(&["status".into()], 4000).await {
-        Ok((stdout, _)) => stdout,
-        Err(e) => format!("unavailable: {e}"),
-    };
     let inner = state.inner.lock().await;
     let plugin_connected = inner
         .plugin_last_poll
@@ -326,9 +238,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
         "queuedOutbox": inner.outbox.len(),
         "queuedRpc": inner.rpc_queue.len(),
         "eventsBuffered": inner.events.len(),
-        "inboxBuffered": inner.inbox.len(),
         "aiTasksBuffered": inner.ai_tasks.len(),
-        "orcaStatus": orca_status,
     }))
 }
 
@@ -353,7 +263,7 @@ async fn schema_handler() -> Json<Value> {
         "ok": true,
         "bridgeVersion": BRIDGE_VERSION,
         "runtime": "rust",
-        "namespaces": ["core", "discord", "media", "orca"],
+        "namespaces": ["core", "discord", "media"],
     }))
 }
 
@@ -367,10 +277,7 @@ struct WaitQuery {
     user: Option<String>,
 }
 
-async fn get_outbox(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<WaitQuery>,
-) -> Json<Value> {
+async fn get_outbox(State(state): State<Arc<AppState>>, Query(q): Query<WaitQuery>) -> Json<Value> {
     let wait_ms = q.wait.unwrap_or(0).min(25_000);
     {
         let mut inner = state.inner.lock().await;
@@ -397,6 +304,9 @@ async fn post_outbox(State(state): State<Arc<AppState>>, Json(body): Json<Value>
     {
         let mut inner = state.inner.lock().await;
         inner.outbox.push_back(body);
+        while inner.outbox.len() > MAX_OUTBOX {
+            inner.outbox.pop_front();
+        }
     }
     state.outbox_notify.notify_waiters();
     Json(json!({ "ok": true }))
@@ -413,11 +323,8 @@ async fn get_rpc(State(state): State<Arc<AppState>>, Query(q): Query<WaitQuery>)
         }
     }
     if wait_ms > 0 {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(wait_ms),
-            state.rpc_notify.notified(),
-        )
-        .await;
+        let _ =
+            tokio::time::timeout(Duration::from_millis(wait_ms), state.rpc_notify.notified()).await;
     }
     let mut inner = state.inner.lock().await;
     inner.plugin_last_poll = Some(Instant::now());
@@ -429,10 +336,7 @@ async fn post_rpc(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("GET");
+    let method = body.get("method").and_then(Value::as_str).unwrap_or("GET");
     let path = body.get("path").and_then(Value::as_str).unwrap_or("");
     let payload = body.get("body").cloned().filter(|v| !v.is_null());
     match state.call_rpc(method, path, payload, 20_000).await {
@@ -485,10 +389,7 @@ async fn post_events(State(state): State<Arc<AppState>>, Json(mut ev): Json<Valu
     Json(json!({ "ok": true }))
 }
 
-async fn get_events(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<WaitQuery>,
-) -> Json<Value> {
+async fn get_events(State(state): State<Arc<AppState>>, Query(q): Query<WaitQuery>) -> Json<Value> {
     let limit = q.limit.unwrap_or(50).min(MAX_EVENTS);
     let filter = q.event.as_deref();
     let inner = state.inner.lock().await;
@@ -496,11 +397,7 @@ async fn get_events(
         .events
         .iter()
         .rev()
-        .filter(|e| {
-            filter.is_none_or(|f| {
-                e.get("event").and_then(Value::as_str) == Some(f)
-            })
-        })
+        .filter(|e| filter.is_none_or(|f| e.get("event").and_then(Value::as_str) == Some(f)))
         .take(limit)
         .cloned()
         .collect();
@@ -544,32 +441,6 @@ async fn get_voice_states(
     Json(json!({ "ok": true, "voice_states": states }))
 }
 
-async fn post_inbox(State(state): State<Arc<AppState>>, Json(mut body): Json<Value>) -> Json<Value> {
-    if let Some(obj) = body.as_object_mut() {
-        obj.entry("id").or_insert_with(|| json!(Uuid::new_v4().to_string()));
-        obj.entry("ts").or_insert_with(|| json!(now_ms()));
-    }
-    let mut inner = state.inner.lock().await;
-    inner.inbox.push_back(body);
-    while inner.inbox.len() > MAX_INBOX {
-        inner.inbox.pop_front();
-    }
-    Json(json!({ "ok": true }))
-}
-
-async fn get_inbox(State(state): State<Arc<AppState>>, Query(q): Query<WaitQuery>) -> Json<Value> {
-    let limit = q.limit.unwrap_or(20).min(MAX_INBOX);
-    let inner = state.inner.lock().await;
-    let items: Vec<Value> = inner.inbox.iter().rev().take(limit).cloned().collect();
-    Json(json!({ "ok": true, "items": items }))
-}
-
-async fn delete_inbox(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut inner = state.inner.lock().await;
-    inner.inbox.clear();
-    Json(json!({ "ok": true }))
-}
-
 async fn get_ai_providers() -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -585,6 +456,252 @@ async fn get_ai_config() -> Json<Value> {
 async fn put_ai_config(Json(cfg): Json<AiConfig>) -> Json<Value> {
     let saved = save_ai_config(&cfg);
     Json(json!({ "ok": true, "config": saved }))
+}
+
+async fn post_ai_run(Json(body): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let prompt = body
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    validate_ai_text(&prompt, "prompt")?;
+    validate_ai_text(&content, "content")?;
+    if prompt.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Missing prompt" })),
+        ));
+    }
+    let overrides = AiConfig {
+        provider: body
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        custom_bin: body
+            .get("custom_bin")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        custom_args: body
+            .get("custom_args")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        exec_mode: body
+            .get("exec_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        default_model: body
+            .get("default_model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+    };
+    match run_ai_task(&prompt, &content, overrides).await {
+        Ok((provider, result)) => Ok(Json(
+            json!({ "ok": true, "provider": provider, "result": result }),
+        )),
+        Err(e) => Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )),
+    }
+}
+
+fn pct_encode_query(input: &str) -> String {
+    let mut out = String::new();
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn validate_ai_text(value: &str, field: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    if value.len() > MAX_AI_TEXT_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "ok": false,
+                "error": format!("{field} exceeds the {} KiB limit", MAX_AI_TEXT_BYTES / 1024),
+            })),
+        ));
+    }
+    Ok(())
+}
+
+async fn post_scan_guilds(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let query = body
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if query.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Missing query" })),
+        ));
+    }
+    let limit_per_guild = body
+        .get("limit_per_guild")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .clamp(1, 25) as usize;
+    let max_guilds = body
+        .get("max_guilds")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 200) as usize;
+
+    let guilds_rpc = state
+        .call_rpc("GET", "/users/@me/guilds", None, 20_000)
+        .await
+        .map_err(|(c, e)| (c, Json(e)))?;
+    let guilds_val: Value = guilds_rpc
+        .get("body")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let guilds = guilds_val.as_array().cloned().unwrap_or_default();
+
+    let encoded_q = pct_encode_query(&query);
+    let mut seen_norm = std::collections::HashSet::new();
+    let mut matches_out = Vec::new();
+    let mut scanned = 0usize;
+    let mut guilds_with_hits = 0usize;
+
+    for g in guilds.into_iter().take(max_guilds) {
+        let Some(gid) = g.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let gname = g.get("name").and_then(Value::as_str).unwrap_or(gid);
+        scanned += 1;
+
+        let path = format!(
+            "/guilds/{gid}/messages/search?content={encoded_q}&sort_by=timestamp&sort_order=desc"
+        );
+        let mut parsed_body: Option<Value> = None;
+        for _ in 0..3 {
+            let Ok(res) = state.call_rpc("GET", &path, None, 20_000).await else {
+                break;
+            };
+            let status = res.get("status").and_then(Value::as_u64).unwrap_or(0);
+            let parsed: Value = res
+                .get("body")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            if status == 202 || status == 429 {
+                let wait_s = parsed
+                    .get("retry_after")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.5)
+                    .clamp(0.5, 4.0);
+                tokio::time::sleep(Duration::from_secs_f64(wait_s)).await;
+                continue;
+            }
+            if status == 200 {
+                parsed_body = Some(parsed);
+            }
+            break;
+        }
+
+        let Some(pb) = parsed_body else { continue };
+        let total = pb.get("total_results").and_then(Value::as_u64).unwrap_or(0);
+        let groups = pb
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if total == 0 || groups.is_empty() {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            continue;
+        }
+        guilds_with_hits += 1;
+
+        let mut added_for_guild = 0usize;
+        for grp in groups {
+            if added_for_guild >= limit_per_guild {
+                break;
+            }
+            let Some(arr) = grp.as_array() else { continue };
+            let msg = arr
+                .iter()
+                .find(|m| m.get("hit").and_then(Value::as_bool) == Some(true))
+                .or_else(|| arr.first());
+            let Some(m) = msg else { continue };
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let norm: String = content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+                .chars()
+                .take(120)
+                .collect();
+            if !norm.is_empty() && !seen_norm.insert(norm) {
+                continue;
+            }
+            let cid = m.get("channel_id").and_then(Value::as_str).unwrap_or("");
+            let mid = m.get("id").and_then(Value::as_str).unwrap_or("");
+            let author = m
+                .get("author")
+                .and_then(|a| {
+                    a.get("global_name")
+                        .and_then(Value::as_str)
+                        .or_else(|| a.get("username").and_then(Value::as_str))
+                })
+                .unwrap_or("unknown");
+            let ts = m.get("timestamp").and_then(Value::as_str).unwrap_or("");
+            matches_out.push(json!({
+                "guild_id": gid,
+                "guild_name": gname,
+                "channel_id": cid,
+                "message_id": mid,
+                "timestamp": ts,
+                "author": author,
+                "content": content.chars().take(500).collect::<String>(),
+                "jump_url": format!("https://discord.com/channels/{gid}/{cid}/{mid}"),
+            }));
+            added_for_guild += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+
+    matches_out.sort_by(|a, b| {
+        b.get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(a.get("timestamp").and_then(Value::as_str).unwrap_or(""))
+    });
+
+    Ok(Json(json!({
+        "ok": true,
+        "query": query,
+        "scanned_guilds": scanned,
+        "guilds_with_hits": guilds_with_hits,
+        "deduped_matches": matches_out.len(),
+        "matches": matches_out,
+    })))
 }
 
 async fn post_ai_task(
@@ -612,6 +729,8 @@ async fn post_ai_task(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    validate_ai_text(&prompt, "prompt")?;
+    validate_ai_text(&original_content, "original_content")?;
     let label_suffix = body
         .get("label_suffix")
         .and_then(Value::as_str)
@@ -661,8 +780,14 @@ async fn post_ai_task(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
-        guild_id: body.get("guild_id").and_then(Value::as_str).map(str::to_owned),
-        author_id: body.get("author_id").and_then(Value::as_str).map(str::to_owned),
+        guild_id: body
+            .get("guild_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        author_id: body
+            .get("author_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         original_content: original_content.clone(),
         prompt: prompt.clone(),
         label_suffix: label_suffix.clone(),
@@ -684,7 +809,9 @@ async fn post_ai_task(
 
     let st = Arc::clone(&state);
     let tid = task_id.clone();
+    let ai_slots = Arc::clone(&state.ai_slots);
     tokio::spawn(async move {
+        let _slot = ai_slots.acquire_owned().await.ok();
         let res = run_ai_task(&prompt, &original_content, overrides).await;
         let (status, provider_opt, text_opt, err_opt, note_md) = match res {
             Ok((prov, answer)) => {
@@ -787,7 +914,9 @@ async fn post_ai_task_result(
             10_000,
         )
         .await;
-    Ok(Json(json!({ "ok": true, "task_id": task_id, "message_id": message_id })))
+    Ok(Json(
+        json!({ "ok": true, "task_id": task_id, "message_id": message_id }),
+    ))
 }
 
 async fn post_message_note(
@@ -852,6 +981,30 @@ async fn rpc_proxy(
     }
 }
 
+fn pct_decode_query(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn discord_fallback(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -869,13 +1022,27 @@ async fn discord_fallback(
     // High-level shortcuts
     match (method.as_str(), path) {
         ("GET", "/discord/me") => return rpc_proxy(&state, "GET", "/users/@me", None).await,
-        ("GET", "/discord/guilds") => return rpc_proxy(&state, "GET", "/users/@me/guilds", None).await,
-        ("GET", "/discord/dms") => return rpc_proxy(&state, "GET", "/users/@me/channels", None).await,
-        ("GET", "/discord/relationships") => return rpc_proxy(&state, "GET", "/users/@me/relationships", None).await,
-        ("GET", "/discord/online-friends") => return rpc_proxy(&state, "ONLINE_FRIENDS", "/online-friends", None).await,
-        ("GET", "/discord/favorite-gifs") => return rpc_proxy(&state, "FAVORITE_GIFS", "/favorite-gifs", None).await,
-        ("GET", "/discord/current-place") => return rpc_proxy(&state, "CURRENT_PLACE", "/current-place", None).await,
-        ("GET", "/discord/host-info") => return rpc_proxy(&state, "HOST_INFO", "/host-info", None).await,
+        ("GET", "/discord/guilds") => {
+            return rpc_proxy(&state, "GET", "/users/@me/guilds", None).await
+        }
+        ("GET", "/discord/dms") => {
+            return rpc_proxy(&state, "GET", "/users/@me/channels", None).await
+        }
+        ("GET", "/discord/relationships") => {
+            return rpc_proxy(&state, "GET", "/users/@me/relationships", None).await
+        }
+        ("GET", "/discord/online-friends") => {
+            return rpc_proxy(&state, "ONLINE_FRIENDS", "/online-friends", None).await
+        }
+        ("GET", "/discord/favorite-gifs") => {
+            return rpc_proxy(&state, "FAVORITE_GIFS", "/favorite-gifs", None).await
+        }
+        ("GET", "/discord/current-place") => {
+            return rpc_proxy(&state, "CURRENT_PLACE", "/current-place", None).await
+        }
+        ("GET", "/discord/host-info") => {
+            return rpc_proxy(&state, "HOST_INFO", "/host-info", None).await
+        }
         ("GET", "/discord/mentions") => {
             return rpc_proxy(&state, "GET", &format!("/users/@me/mentions{query}"), None).await;
         }
@@ -889,20 +1056,39 @@ async fn discord_fallback(
             return rpc_proxy(&state, "GET", &format!("/gifs/search{query}"), None).await;
         }
         ("POST", "/discord/sql") => return rpc_proxy(&state, "SQL", "/sql", body).await,
-        ("POST", "/discord/ui/toast") => return rpc_proxy(&state, "TOAST", "/ui/toast", body).await,
-        ("POST", "/discord/ui/notify") => return rpc_proxy(&state, "NOTIFY", "/ui/notify", body).await,
+        ("POST", "/discord/ui/toast") => {
+            return rpc_proxy(&state, "TOAST", "/ui/toast", body).await
+        }
+        ("POST", "/discord/ui/notify") => {
+            return rpc_proxy(&state, "NOTIFY", "/ui/notify", body).await
+        }
         ("POST", "/discord/ui/copy") => return rpc_proxy(&state, "COPY", "/ui/copy", body).await,
-        ("POST", "/discord/ui/open-url") => return rpc_proxy(&state, "OPEN_URL", "/ui/open-url", body).await,
+        ("POST", "/discord/ui/open-url") => {
+            return rpc_proxy(&state, "OPEN_URL", "/ui/open-url", body).await
+        }
         ("GET", "/discord/cache/stats") => {
             let sql = "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name";
-            return rpc_proxy(&state, "SQL", "/sql", Some(json!({ "query": sql, "args": [] }))).await;
+            return rpc_proxy(
+                &state,
+                "SQL",
+                "/sql",
+                Some(json!({ "query": sql, "args": [] })),
+            )
+            .await;
         }
         ("GET", "/discord/cache/users") => {
-            let q = uri
+            let raw_q = uri
                 .query()
                 .and_then(|qs| qs.split('&').find_map(|p| p.strip_prefix("q=")))
                 .unwrap_or("");
-            let sql = "SELECT key, value FROM kv WHERE key LIKE 'user:%' AND value LIKE ? LIMIT 25";
+            let limit = uri
+                .query()
+                .and_then(|qs| qs.split('&').find_map(|p| p.strip_prefix("limit=")))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(25)
+                .clamp(1, 100);
+            let q = pct_decode_query(raw_q);
+            let sql = format!("SELECT k, v FROM users WHERE CAST(v AS TEXT) LIKE ? LIMIT {limit}");
             return rpc_proxy(
                 &state,
                 "SQL",
@@ -919,15 +1105,22 @@ async fn discord_fallback(
         if let Some(cid) = path.strip_prefix("/discord/format-messages/") {
             if is_snowflake(cid) {
                 let res = state
-                    .call_rpc("GET", &format!("/channels/{cid}/messages{query}"), None, 20_000)
+                    .call_rpc(
+                        "GET",
+                        &format!("/channels/{cid}/messages{query}"),
+                        None,
+                        20_000,
+                    )
                     .await
                     .map_err(|(c, e)| (c, Json(e)))?;
-                return Ok(Json(json!({ "ok": true, "channel_id": cid, "result": res })));
+                return Ok(Json(
+                    json!({ "ok": true, "channel_id": cid, "result": res }),
+                ));
             }
         }
     }
 
-    // Upload / voice-message with strict path validation
+    // Upload / voice-message using Discord's 2-step signed attachment flow
     if method == Method::POST && (path.ends_with("/upload") || path.ends_with("/voice-message")) {
         let is_voice = path.ends_with("/voice-message");
         let cid = path
@@ -942,31 +1135,155 @@ async fn discord_fallback(
         }
         let b = body.unwrap_or_else(|| json!({}));
         let raw_file = b.get("file").and_then(Value::as_str).unwrap_or("");
-        let resolved = validate_path_inside(&allowed_user_dirs(), raw_file)
-            .map_err(|e| (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "error": e }))))?;
+        let resolved = validate_path_inside(&allowed_user_dirs(), raw_file).map_err(|e| {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": e })),
+            )
+        })?;
+        let meta = tokio::fs::metadata(&resolved).await.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("Cannot stat file: {e}") })),
+            )
+        })?;
+        if meta.len() == 0 || meta.len() > MAX_UPLOAD_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({ "ok": false, "error": "File must be between 1 byte and 25 MiB" })),
+            ));
+        }
         let data = tokio::fs::read(&resolved).await.map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": format!("Cannot read file: {e}") })),
             )
         })?;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
         let filename = resolved
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("upload.bin");
-        let rpc_method = if is_voice { "VOICE_MESSAGE" } else { "UPLOAD" };
+            .unwrap_or(if is_voice {
+                "voice-message.ogg"
+            } else {
+                "upload.bin"
+            })
+            .to_owned();
+
+        // Step 1: request signed GCS upload URL from Discord via the active session
+        let attach_req = json!({
+            "files": [{ "filename": filename, "file_size": data.len(), "id": "1" }]
+        });
+        let attach_rpc = state
+            .call_rpc(
+                "POST",
+                &format!("/channels/{cid}/attachments"),
+                Some(attach_req),
+                20_000,
+            )
+            .await
+            .map_err(|(c, e)| (c, Json(e)))?;
+        let attach_body: Value = attach_rpc
+            .get("body")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or(Value::Null);
+        let slot = attach_body
+            .get("attachments")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": "Discord did not return an attachment upload slot", "raw": attach_rpc })),
+                )
+            })?;
+        let upload_url = slot.get("upload_url").and_then(Value::as_str).unwrap_or("");
+        let uploaded_filename = slot
+            .get("upload_filename")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if upload_url.is_empty() || uploaded_filename.is_empty() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(
+                    json!({ "ok": false, "error": "Invalid attachment upload slot from Discord" }),
+                ),
+            ));
+        }
+
+        // Step 2: PUT raw bytes to the signed upload URL (no Discord token sent)
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                )
+            })?;
+        let put_res = http_client
+            .put(upload_url)
+            .header(
+                "Content-Type",
+                if is_voice {
+                    "audio/ogg"
+                } else {
+                    "application/octet-stream"
+                },
+            )
+            .body(data)
+            .send()
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": format!("Upload PUT failed: {e}") })),
+                )
+            })?;
+        if !put_res.status().is_success() {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(
+                    json!({ "ok": false, "error": format!("Attachment upload returned HTTP {}", put_res.status()) }),
+                ),
+            ));
+        }
+
+        // Step 3: post the message referencing the uploaded attachment
+        let mut att = json!({
+            "id": "0",
+            "filename": filename,
+            "uploaded_filename": uploaded_filename,
+        });
+        if let Some(desc) = b
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            att["description"] = json!(desc);
+        }
+        let msg_payload = if is_voice {
+            json!({
+                "flags": 8192,
+                "attachments": [{
+                    "id": "0",
+                    "filename": filename,
+                    "uploaded_filename": uploaded_filename,
+                    "duration_secs": b.get("duration_secs").and_then(Value::as_f64).unwrap_or(5.0),
+                    "waveform": b.get("waveform").and_then(Value::as_str).unwrap_or("AAAAAAAA"),
+                }]
+            })
+        } else {
+            json!({
+                "content": b.get("content").and_then(Value::as_str).unwrap_or(""),
+                "attachments": [att],
+            })
+        };
         return rpc_proxy(
             &state,
-            rpc_method,
+            "POST",
             &format!("/channels/{cid}/messages"),
-            Some(json!({
-                "channel_id": cid,
-                "filename": filename,
-                "data_base64": b64,
-                "content": b.get("content").and_then(Value::as_str).unwrap_or(""),
-                "description": b.get("description").and_then(Value::as_str).unwrap_or(""),
-            })),
+            Some(msg_payload),
         )
         .await;
     }
@@ -981,14 +1298,27 @@ async fn discord_fallback(
                         "name": b.get("name").and_then(Value::as_str).unwrap_or("New post"),
                         "message": { "content": b.get("content").and_then(Value::as_str).unwrap_or("") },
                     });
-                    return rpc_proxy(&state, "POST", &format!("/channels/{cid}/threads"), Some(payload)).await;
+                    return rpc_proxy(
+                        &state,
+                        "POST",
+                        &format!("/channels/{cid}/threads"),
+                        Some(payload),
+                    )
+                    .await;
                 }
             }
         }
     }
 
-    // Generic Discord REST passthrough for /discord/{guilds,channels,users,stickers,invites,stage-instances,webhooks}/*
+    // Generic Discord REST passthrough (explicitly blocks /auth and MFA endpoints)
     if let Some(discord_rest_path) = path.strip_prefix("/discord") {
+        let lower = discord_rest_path.to_ascii_lowercase();
+        if lower.starts_with("/auth") || lower.contains("/mfa") {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "Authentication endpoints are blocked" })),
+            ));
+        }
         let full_path = format!("{discord_rest_path}{query}");
         return rpc_proxy(&state, method.as_str(), &full_path, body).await;
     }
@@ -1001,13 +1331,23 @@ async fn discord_fallback(
 
 async fn audio_devices_handler() -> Json<Value> {
     if cfg!(target_os = "linux") {
-        let sinks = run_cmd("pactl", &["list", "short", "sinks"], 4000).await.ok().map(|o| o.0);
-        let sources = run_cmd("pactl", &["list", "short", "sources"], 4000).await.ok().map(|o| o.0);
+        let sinks = run_cmd("pactl", &["list", "short", "sinks"], 4000)
+            .await
+            .ok()
+            .map(|o| o.0);
+        let sources = run_cmd("pactl", &["list", "short", "sources"], 4000)
+            .await
+            .ok()
+            .map(|o| o.0);
         Json(json!({ "ok": true, "platform": "linux", "sinks": sinks, "sources": sources }))
     } else {
         let out = run_cmd(
             "powershell.exe",
-            &["-NoProfile", "-Command", "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status | ConvertTo-Json"],
+            &[
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_SoundDevice | Select-Object Name,Status | ConvertTo-Json",
+            ],
             6000,
         )
         .await
@@ -1041,8 +1381,13 @@ async fn video_devices_handler() -> Json<Value> {
     }
 }
 
-async fn screenshot_handler(Json(body): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let mode = body.get("mode").and_then(Value::as_str).unwrap_or("fullscreen");
+async fn screenshot_handler(
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mode = body
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("fullscreen");
     let dir = video_dir();
     let _ = tokio::fs::create_dir_all(&dir).await;
     let out_file: PathBuf = dir.join(format!("shot-{}.png", now_ms()));
@@ -1070,48 +1415,107 @@ async fn screenshot_handler(Json(body): Json<Value>) -> Result<Json<Value>, (Sta
 
     match res {
         Ok(_) => Ok(Json(json!({ "ok": true, "file": out_str, "mode": mode }))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })))),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )),
     }
 }
 
-async fn audio_record_handler(Json(body): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let seconds = body.get("seconds").and_then(Value::as_u64).unwrap_or(3).clamp(1, 30);
+async fn audio_record_handler(
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let seconds = body
+        .get("seconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(3)
+        .clamp(1, 30);
+    let format = match body.get("format").and_then(Value::as_str).unwrap_or("wav") {
+        "ogg" => "ogg",
+        _ => "wav",
+    };
+    let target = body
+        .get("target")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if target.starts_with('-') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid audio target" })),
+        ));
+    }
     let dir = audio_dir();
     let _ = tokio::fs::create_dir_all(&dir).await;
-    let out_file = dir.join(format!("rec-{}.wav", now_ms()));
+    let out_file = dir.join(format!("rec-{}.{format}", now_ms()));
     let out_str = out_file.to_string_lossy().into_owned();
     let secs_str = seconds.to_string();
 
     let res = if cfg!(target_os = "linux") {
-        run_cmd("ffmpeg", &["-y", "-f", "pulse", "-i", "default", "-t", &secs_str, &out_str], (seconds + 5) * 1000).await
+        let input = if target.is_empty() { "default" } else { target };
+        let mut args = vec!["-y", "-f", "pulse", "-i", input, "-t", &secs_str];
+        if format == "ogg" {
+            args.extend(["-c:a", "libopus"]);
+        }
+        args.push(&out_str);
+        run_cmd("ffmpeg", &args, (seconds + 5) * 1000).await
+    } else if !target.is_empty() {
+        let dshow_input = format!("audio={target}");
+        let mut args = vec!["-y", "-f", "dshow", "-i", &dshow_input, "-t", &secs_str];
+        if format == "ogg" {
+            args.extend(["-c:a", "libopus"]);
+        }
+        args.push(&out_str);
+        run_cmd("ffmpeg", &args, (seconds + 5) * 1000).await
     } else {
-        Err("Specify a Windows DirectShow audio device via ffmpeg".into())
+        Err("Specify a Windows DirectShow audio device in target".into())
     };
     match res {
-        Ok(_) => Ok(Json(json!({ "ok": true, "file": out_str, "seconds": seconds }))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })))),
+        Ok(_) => Ok(Json(
+            json!({ "ok": true, "file": out_str, "seconds": seconds, "format": format }),
+        )),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )),
     }
 }
 
 async fn virtual_mic_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let inner = state.inner.lock().await;
-    Json(json!({ "ok": true, "active": inner.virtual_mic_id.is_some(), "module_id": inner.virtual_mic_id }))
+    Json(
+        json!({ "ok": true, "active": inner.virtual_mic_id.is_some(), "module_id": inner.virtual_mic_id }),
+    )
 }
 
-async fn virtual_mic_create(State(state): State<Arc<AppState>>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+async fn virtual_mic_create(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if !cfg!(target_os = "linux") {
         return Err((
             StatusCode::NOT_IMPLEMENTED,
-            Json(json!({ "ok": false, "error": "Windows requires a virtual audio cable driver (e.g., VB-Cable)" })),
+            Json(
+                json!({ "ok": false, "error": "Windows requires a virtual audio cable driver (e.g., VB-Cable)" }),
+            ),
         ));
     }
     let (id, _) = run_cmd(
         "pactl",
-        &["load-module", "module-null-sink", "sink_name=discord_mcp_mic", "sink_properties=device.description=DiscordMCP_VirtualMic"],
+        &[
+            "load-module",
+            "module-null-sink",
+            "sink_name=discord_mcp_mic",
+            "sink_properties=device.description=DiscordMCP_VirtualMic",
+        ],
         5000,
     )
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e }))))?;
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+    })?;
     let mut inner = state.inner.lock().await;
     inner.virtual_mic_id = Some(id.clone());
     Ok(Json(json!({ "ok": true, "module_id": id })))
@@ -1125,45 +1529,6 @@ async fn virtual_mic_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
-async fn virtual_cam_status(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let inner = state.inner.lock().await;
-    Json(json!({ "ok": true, "active": inner.virtual_cam_pid.is_some(), "pid": inner.virtual_cam_pid }))
-}
-
-async fn orca_exec_handler(Json(body): Json<Value>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let args: Vec<String> = body
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !is_allowed_orca_args(&args) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "ok": false, "error": "Command prefix not in safe allowlist" })),
-        ));
-    }
-    let timeout_ms = body
-        .get("timeoutMs")
-        .and_then(Value::as_u64)
-        .unwrap_or(15_000)
-        .clamp(1000, 30_000);
-    match run_orca(&args, timeout_ms).await {
-        Ok((stdout, stderr)) => Ok(Json(json!({ "ok": true, "args": args, "stdout": stdout, "stderr": stderr }))),
-        Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e })))),
-    }
-}
-
-async fn orca_agents_handler() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    match run_orca(&["agent".into(), "installed".into()], 8000).await {
-        Ok((stdout, _)) => Ok(Json(json!({ "ok": true, "raw": stdout }))),
-        Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e })))),
-    }
-}
-
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -1175,9 +1540,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/discord/events", get(get_events).post(post_events))
         .route("/discord/events/stream", get(stream_events))
         .route("/discord/voice-states", get(get_voice_states))
-        .route("/discord/inbox", get(get_inbox).post(post_inbox).delete(delete_inbox))
         .route("/discord/ai-providers", get(get_ai_providers))
         .route("/discord/ai-config", get(get_ai_config).put(put_ai_config))
+        .route("/discord/ai-run", post(post_ai_run))
+        .route("/discord/scan-guilds", post(post_scan_guilds))
         .route("/discord/ai-tasks", get(get_ai_tasks).post(post_ai_task))
         .route("/discord/ai-tasks/{id}/result", post(post_ai_task_result))
         .route("/discord/message-note", post(post_message_note))
@@ -1185,15 +1551,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/discord/{*rest}", any(discord_fallback))
         .route("/audio/devices", get(audio_devices_handler))
         .route("/audio/record", post(audio_record_handler))
-        .route("/audio/virtual-mic", get(virtual_mic_status).delete(virtual_mic_stop))
+        .route(
+            "/audio/virtual-mic",
+            get(virtual_mic_status).delete(virtual_mic_stop),
+        )
         .route("/audio/virtual-mic/create", post(virtual_mic_create))
         .route("/video/devices", get(video_devices_handler))
         .route("/video/screenshot", post(screenshot_handler))
-        .route("/video/virtual-camera", get(virtual_cam_status))
-        .route("/agents", get(orca_agents_handler))
-        .route("/orca/exec", post(orca_exec_handler))
-        .layer(middleware::from_fn_with_state(Arc::clone(&state), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth_middleware,
+        ))
         .layer(middleware::from_fn(security_headers_middleware))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 
@@ -1218,14 +1588,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_blocks_arbitrary_commands() {
-        assert!(is_allowed_orca_args(&["status".into()]));
-        assert!(is_allowed_orca_args(&["agent".into(), "installed".into()]));
-        assert!(!is_allowed_orca_args(&["rm".into(), "-rf".into()]));
-        assert!(!is_allowed_orca_args(&[]));
-    }
-
-    #[test]
     fn formats_multiline_blockquote_note() {
         let md = format_ai_note_markdown("Antigravity · Spanish", "Hola\nMundo");
         assert_eq!(md, "> **[Antigravity · Spanish]**\n> Hola\n> Mundo");
@@ -1243,13 +1605,24 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let health = client.get(format!("http://{addr}/health")).send().await.unwrap();
+        let health = client
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
-        assert_eq!(health.headers().get("x-content-type-options").unwrap(), "nosniff");
+        assert_eq!(
+            health.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
         assert_eq!(health.headers().get("cache-control").unwrap(), "no-store");
         assert_eq!(health.headers().get("x-frame-options").unwrap(), "DENY");
 
-        let unauth = client.get(format!("http://{addr}/schema")).send().await.unwrap();
+        let unauth = client
+            .get(format!("http://{addr}/schema"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
         let wrong = client
@@ -1272,5 +1645,73 @@ mod tests {
         assert_eq!(body["runtime"], "rust");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn request_body_limit_rejects_oversized_events() {
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = build_router(AppState::new(token.to_owned()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let body =
+            serde_json::json!({ "event": "TEST", "data": "x".repeat(MAX_REQUEST_BODY_BYTES) });
+        let response = reqwest::Client::new()
+            .post(format!("http://{addr}/discord/events"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_queue_has_a_hard_bound() {
+        let state = AppState::new("token".to_owned());
+        let mut pending = Vec::with_capacity(MAX_RPC_QUEUE);
+        for _ in 0..MAX_RPC_QUEUE {
+            let state = Arc::clone(&state);
+            pending.push(tokio::spawn(async move {
+                state.call_rpc("GET", "/test", None, 60_000).await
+            }));
+        }
+        while state.inner.lock().await.rpc_queue.len() < MAX_RPC_QUEUE {
+            tokio::task::yield_now().await;
+        }
+        let err = state
+            .call_rpc("GET", "/overflow", None, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+        for task in pending {
+            task.abort();
+        }
+    }
+
+    #[test]
+    fn ai_text_limit_is_enforced() {
+        assert!(validate_ai_text("ok", "prompt").is_ok());
+        assert_eq!(
+            validate_ai_text(&"x".repeat(MAX_AI_TEXT_BYTES + 1), "prompt")
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
+
+    #[tokio::test]
+    async fn timed_out_rpc_is_removed_from_queue() {
+        let state = AppState::new("token".to_owned());
+        let err = state
+            .call_rpc("GET", "/timeout", None, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
+        assert!(state.inner.lock().await.rpc_queue.is_empty());
     }
 }

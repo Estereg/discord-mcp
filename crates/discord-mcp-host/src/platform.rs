@@ -1,8 +1,9 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use rand::RngCore;
 use serde::Serialize;
@@ -96,6 +97,45 @@ pub fn protect_secret_file(path: &Path) {
     }
 }
 
+pub fn write_secret_file(path: &Path, content: &str) {
+    let Some(parent) = path.parent() else { return };
+    let _ = fs::create_dir_all(parent);
+    let suffix = format!(".tmp-{}", rand::random::<u64>());
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("secret");
+    let temp = parent.join(format!(".{name}{suffix}"));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(&temp) else {
+        return;
+    };
+    let write_res = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if write_res.is_err() {
+        let _ = fs::remove_file(&temp);
+        return;
+    }
+    protect_secret_file(&temp);
+    if fs::rename(&temp, path).is_err() {
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&temp, path);
+        }
+        let _ = fs::remove_file(&temp);
+    }
+    protect_secret_file(path);
+}
+
 pub fn ensure_token() -> String {
     if let Ok(tok) = env::var("ORCA_BRIDGE_TOKEN") {
         let trimmed = tok.trim();
@@ -116,8 +156,7 @@ pub fn ensure_token() -> String {
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    let _ = fs::write(&path, format!("{token}\n"));
-    protect_secret_file(&path);
+    write_secret_file(&path, &format!("{token}\n"));
     token
 }
 
@@ -166,17 +205,37 @@ pub fn allowed_user_dirs() -> Vec<PathBuf> {
         }
     }
     let mut seen = HashSet::new();
-    dirs.into_iter().filter(|d| seen.insert(d.clone())).collect()
+    dirs.into_iter()
+        .filter(|d| seen.insert(d.clone()))
+        .collect()
 }
 
 pub fn is_path_inside(base: &Path, target: &Path) -> bool {
     let norm = |p: &Path| {
         let s = p.to_string_lossy().to_string();
-        if cfg!(windows) { s.to_lowercase() } else { s }
+        if cfg!(windows) {
+            s.to_lowercase()
+        } else {
+            s
+        }
     };
     let b = norm(base);
     let t = norm(target);
     t == b || t.starts_with(&format!("{b}{}", std::path::MAIN_SEPARATOR))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 pub fn validate_path_inside(allowed: &[PathBuf], raw_path: &str) -> Result<PathBuf, String> {
@@ -184,17 +243,45 @@ pub fn validate_path_inside(allowed: &[PathBuf], raw_path: &str) -> Result<PathB
     if trimmed.is_empty() {
         return Err("Missing file path".into());
     }
-    let p = PathBuf::from(trimmed);
-    let resolved = if p.exists() {
-        fs::canonicalize(&p).map_err(|e| format!("Failed to resolve path: {e}"))?
+    let raw = PathBuf::from(trimmed);
+    let abs = if raw.is_absolute() {
+        raw
     } else {
-        p
+        env::current_dir()
+            .map_err(|e| format!("Failed to get current dir: {e}"))?
+            .join(raw)
+    };
+    let resolved = if abs.exists() {
+        fs::canonicalize(&abs).map_err(|e| format!("Failed to resolve path: {e}"))?
+    } else {
+        let lex = normalize_lexical(&abs);
+        // Canonicalize the nearest existing ancestor to prevent symlink escapes
+        let mut ancestor = lex.as_path();
+        let mut tail = Vec::new();
+        while !ancestor.exists() {
+            if let Some(name) = ancestor.file_name() {
+                tail.push(name.to_os_string());
+            }
+            match ancestor.parent() {
+                Some(p) => ancestor = p,
+                None => break,
+            }
+        }
+        let mut base = if ancestor.exists() {
+            fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf())
+        } else {
+            ancestor.to_path_buf()
+        };
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        base
     };
     let ok = allowed.iter().any(|dir| {
         let base = if dir.exists() {
             fs::canonicalize(dir).unwrap_or_else(|_| dir.clone())
         } else {
-            dir.clone()
+            normalize_lexical(dir)
         };
         is_path_inside(&base, &resolved)
     });
@@ -206,24 +293,6 @@ pub fn validate_path_inside(allowed: &[PathBuf], raw_path: &str) -> Result<PathB
 
 pub fn is_snowflake(val: &str) -> bool {
     (15..=22).contains(&val.len()) && val.bytes().all(|b| b.is_ascii_digit())
-}
-
-pub fn orca_bin() -> String {
-    if let Ok(b) = env::var("ORCA_BIN") {
-        if !b.trim().is_empty() {
-            return b;
-        }
-    }
-    if cfg!(windows) {
-        "orca.exe".into()
-    } else {
-        let shim = home_dir().join(".config/orca/linux-orca-cli-shim/orca");
-        if shim.exists() {
-            shim.to_string_lossy().into_owned()
-        } else {
-            "orca".into()
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -238,30 +307,33 @@ pub struct PlatformCapabilities {
     pub tools: serde_json::Value,
 }
 
-fn check_tool(bin: &str, arg: &str) -> bool {
+fn check_tool(bin: &str, args: &[&str]) -> bool {
     Command::new(bin)
-        .arg(arg)
-        .output()
-        .map(|o| o.status.success())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
         .unwrap_or(false)
 }
 
 pub fn platform_capabilities() -> PlatformCapabilities {
     let tools = if cfg!(target_os = "linux") {
         serde_json::json!({
-            "ffmpeg": check_tool("ffmpeg", "-version"),
-            "ffprobe": check_tool("ffprobe", "-version"),
-            "pactl": check_tool("pactl", "--version"),
-            "pw-record": check_tool("pw-record", "--version"),
-            "pw-play": check_tool("pw-play", "--version"),
-            "gst-launch-1.0": check_tool("gst-launch-1.0", "--version"),
-            "spectacle": check_tool("spectacle", "--version"),
+            "ffmpeg": check_tool("ffmpeg", &["-version"]),
+            "ffprobe": check_tool("ffprobe", &["-version"]),
+            "pactl": check_tool("pactl", &["--version"]),
+            "pw-record": check_tool("pw-record", &["--version"]),
+            "pw-play": check_tool("pw-play", &["--version"]),
+            "gst-launch-1.0": check_tool("gst-launch-1.0", &["--version"]),
+            "spectacle": check_tool("spectacle", &["--version"]),
         })
     } else {
         serde_json::json!({
-            "ffmpeg": check_tool("ffmpeg", "-version"),
-            "ffprobe": check_tool("ffprobe", "-version"),
-            "powershell": check_tool("powershell.exe", "-NoProfile"),
+            "ffmpeg": check_tool("ffmpeg", &["-version"]),
+            "ffprobe": check_tool("ffprobe", &["-version"]),
+            "powershell": check_tool("powershell.exe", &["-NoProfile", "-Command", "exit 0"]),
         })
     };
     PlatformCapabilities {
@@ -292,5 +364,18 @@ mod tests {
         let base = env::temp_dir().join("discord-mcp-boundary-test");
         assert!(is_path_inside(&base, &base.join("a.txt")));
         assert!(!is_path_inside(&base, &env::temp_dir().join("outside.txt")));
+        let escape = base.join("..").join("..").join("etc").join("passwd");
+        assert!(validate_path_inside(&[base], &escape.to_string_lossy()).is_err());
+    }
+
+    #[test]
+    fn write_secret_file_creates_and_replaces() {
+        let dir = env::temp_dir().join(format!("discord-mcp-secret-{}", rand::random::<u64>()));
+        let path = dir.join("bridge.token");
+        write_secret_file(&path, "first-secret\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first-secret\n");
+        write_secret_file(&path, "second-secret\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second-secret\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
