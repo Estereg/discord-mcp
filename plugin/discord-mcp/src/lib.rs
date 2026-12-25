@@ -34,7 +34,7 @@ use sunbird::plugin::{
    appearance,
    discord,
    discord_write,
-   entities::Message,
+   entities::{Message, StickerFormat},
    gateway,
    host,
    http,
@@ -1620,12 +1620,59 @@ fn build_select_entries(query: &str, selected: &str) -> (Vec<SelectEntry>, Strin
    (entries, effective_selected)
 }
 
+fn collect_message_image_urls(message: &Message) -> Vec<String> {
+   let mut out = Vec::new();
+   let mut push = |u: String| {
+      if out.len() < 4 && !u.is_empty() && !out.iter().any(|x| x == &u) {
+         out.push(u);
+      }
+   };
+   for att in message.attachments() {
+      let ct = att.content_type().unwrap_or_default();
+      let url = att.proxy_url().or_else(|| att.url()).unwrap_or_default();
+      if ct.starts_with("image/") {
+         push(url);
+      } else if let Some((preview, _, _)) = media_preview_url(&url) {
+         push(preview);
+      }
+   }
+   for emb in message.embeds() {
+      if let Some(m) = emb.image() {
+         if let Some(u) = m.proxy_url().or_else(|| m.url()) {
+            push(u);
+         }
+      } else if let Some(m) = emb.thumbnail() {
+         if let Some(u) = m.proxy_url().or_else(|| m.url()) {
+            push(u);
+         }
+      }
+   }
+   for st in message.sticker_items() {
+      match st.format {
+         StickerFormat::Png | StickerFormat::Apng => {
+            push(format!("https://media.discordapp.net/stickers/{}.png", st.id));
+         },
+         StickerFormat::Gif => {
+            push(format!("https://media.discordapp.net/stickers/{}.gif", st.id));
+         },
+         StickerFormat::Lottie => {},
+      }
+   }
+   for snap in message.snapshots() {
+      for u in collect_message_image_urls(&snap) {
+         push(u);
+      }
+   }
+   out
+}
+
 async fn submit_ai_task(
    mid: Snowflake,
    channel: Option<String>,
    guild: Option<String>,
    author: Option<String>,
    content: String,
+   image_urls: Vec<String>,
    prompt: String,
    label_suffix: &str,
    pending_msg: &str,
@@ -1644,6 +1691,7 @@ async fn submit_ai_task(
       "guild_id": guild,
       "author_id": author,
       "original_content": content,
+      "image_urls": image_urls,
       "prompt": prompt,
       "label_suffix": label_suffix,
       "provider": opts.ai_provider.trim(),
@@ -1901,7 +1949,8 @@ impl Plugin for DiscordMcp {
             return false;
          }
          let has_text = message.content().is_some_and(|c| !c.trim().is_empty());
-         if !has_text {
+         let has_media = !collect_message_image_urls(message).is_empty();
+         if !has_text && !has_media {
             return false;
          }
          let author_id = message.author().and_then(|u| u.id());
@@ -2074,6 +2123,7 @@ impl Plugin for DiscordMcp {
       let guild = message.guild().map(|s| s.to_string());
       let author = message.author().and_then(|u| u.id().map(|s| s.to_string()));
       let content = message.content().unwrap_or_default();
+      let image_urls = collect_message_image_urls(message);
 
       let ui = t();
       let lang = active_language();
@@ -2083,7 +2133,18 @@ impl Plugin for DiscordMcp {
             return;
          };
          let prompt = build_summary_prompt(&content, lang);
-         submit_ai_task(mid, channel, guild, author, content, prompt, ui.label_summary, ui.pending_summarizing).await;
+         submit_ai_task(
+            mid,
+            channel,
+            guild,
+            author,
+            content,
+            image_urls,
+            prompt,
+            ui.label_summary,
+            ui.pending_summarizing,
+         )
+         .await;
          return;
       }
 
@@ -2098,6 +2159,7 @@ impl Plugin for DiscordMcp {
             guild,
             author,
             content,
+            image_urls,
             prompt,
             &format!("{} ({})", ui.label_translation, lang.native),
             &format!("{} {}...", ui.pending_translating, lang.native),
@@ -2140,7 +2202,7 @@ impl Plugin for DiscordMcp {
             1 => (build_summary_prompt(&content, lang), ui.label_summary.to_owned(), ui.pending_summarizing.to_owned()),
             _ => (build_explain_prompt(lang), ui.label_explanation.to_owned(), ui.pending_explaining.to_owned()),
          };
-         submit_ai_task(mid, channel, guild, author, content, prompt, &suffix, &pending).await;
+         submit_ai_task(mid, channel, guild, author, content, image_urls, prompt, &suffix, &pending).await;
       }
    }
 
