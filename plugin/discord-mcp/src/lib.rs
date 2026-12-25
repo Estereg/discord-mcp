@@ -413,6 +413,9 @@ fn register_ui_actions() -> Vec<Action> {
    if let Ok(a) = add_menu_action(Hook::ChannelMenu.into(), MenuTarget::Channel, &chan_menu) {
       actions.push(a);
    }
+   if let Ok(a) = add_menu_action(Hook::UserMenu.into(), MenuTarget::User, &chan_menu) {
+      actions.push(a);
+   }
    actions
 }
 
@@ -468,6 +471,7 @@ enum Hook {
    CenterDialog,
    CenterClose,
    ReportTabSelect,
+   UserMenu,
    CenterAction(u16),
    ReportLink(u16),
 }
@@ -518,6 +522,7 @@ impl From<Hook> for u32 {
          Hook::CenterDialog => 41,
          Hook::CenterClose => 42,
          Hook::ReportTabSelect => 43,
+         Hook::UserMenu => 44,
          Hook::CenterAction(idx) => CENTER_ACTION_BASE + u32::from(idx),
          Hook::ReportLink(idx) => REPORT_LINK_BASE + u32::from(idx),
       }
@@ -574,6 +579,7 @@ impl TryFrom<u32> for Hook {
          41 => Ok(Hook::CenterDialog),
          42 => Ok(Hook::CenterClose),
          43 => Ok(Hook::ReportTabSelect),
+         44 => Ok(Hook::UserMenu),
          _ => Err(()),
       }
    }
@@ -4146,6 +4152,11 @@ impl Plugin for DiscordMcp {
    async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: Snowflake) {
       if tag == Hook::ChannelMenu {
          handle_channel_digest_trigger(id.to_string()).await;
+      } else if tag == Hook::UserMenu {
+         match resolve_dm_channel(&id.to_string()).await {
+            Ok(cid) => handle_channel_digest_trigger(cid).await,
+            Err(e) => toast(truncate_utf8(&e, 140)),
+         }
       }
    }
 
