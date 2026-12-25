@@ -610,7 +610,7 @@ fn std_command_for_provider(bin: &Path, args: &[String]) -> std::process::Comman
     cmd
 }
 
-const CHUNK_THRESHOLD_BYTES: usize = 28_000;
+const CHUNK_THRESHOLD_BYTES: usize = 100_000;
 
 pub fn split_content_chunks(content: &str, max_bytes: usize) -> Vec<String> {
     if content.len() <= max_bytes || max_bytes == 0 {
@@ -865,14 +865,14 @@ async fn run_single(
             .into_owned();
         if mode == "stdin" {
             let args = parse_arg_template(&cfg.custom_args, "", &cfg.default_model);
-            let out = run_exec(&bin, &args, Some(prompt), 120).await?;
+            let out = run_exec(&bin, &args, Some(prompt), 240).await?;
             if out.is_empty() {
                 return Err("custom(stdin): empty output".into());
             }
             return Ok((label, out));
         }
         let args = parse_arg_template(&cfg.custom_args, prompt, &cfg.default_model);
-        let out = run_exec(&bin, &args, None, 120).await?;
+        let out = run_exec(&bin, &args, None, 240).await?;
         if out.is_empty() {
             return Err("custom: empty output".into());
         }
@@ -882,7 +882,7 @@ async fn run_single(
     if provider == "codex" {
         let tmp = env::temp_dir().join(format!("dms-codex-{}.txt", uuid::Uuid::new_v4()));
         let (label, args, stdin_text) = build_cli_invocation("codex", prompt, cfg, Some(&tmp))?;
-        let res = run_exec(&bin, &args, stdin_text.as_deref(), 120).await;
+        let res = run_exec(&bin, &args, stdin_text.as_deref(), 240).await;
         let text = fs::read_to_string(&tmp)
             .ok()
             .map(|s| s.trim().to_owned())
@@ -902,7 +902,7 @@ async fn run_single(
     }
 
     let (label, args, stdin_text) = build_cli_invocation(provider, prompt, cfg, None)?;
-    let out = run_exec(&bin, &args, stdin_text.as_deref(), 120).await?;
+    let out = run_exec(&bin, &args, stdin_text.as_deref(), 240).await?;
     if out.is_empty() {
         return Err(format!("{provider}: empty output"));
     }
@@ -999,19 +999,25 @@ pub async fn run_ai_task(
     }
 
     let total = chunks.len();
-    let mut partials = Vec::with_capacity(total);
-    let mut provider_label = String::new();
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        let chunk_instruction = format!(
-            "You are processing part {} of {} of a larger Discord source. Apply the main instruction below to this segment while preserving 100% of facts, arguments, numbers, dates, names, caveats, and inline URLs. Do not omit details or invent information.\n\nMain instruction:\n{instruction}",
-            idx + 1,
-            total
-        );
-        let prompt = build_task_prompt(&chunk_instruction, &chunk);
-        let (prov, out) = dispatch_prompt(&prompt, &cfg).await?;
-        provider_label = prov;
-        partials.push(format!("=== Part {} of {} ===\n{}", idx + 1, total, out));
-    }
+    let futs = chunks.into_iter().enumerate().map(|(idx, chunk)| {
+        let cfg_ref = &cfg;
+        async move {
+            let chunk_instruction = format!(
+                "Part {} of {} of a Discord source. Apply the instruction below to this segment preserving 100% of facts, numbers, dates, names, caveats, and inline URLs.\n\nInstruction:\n{instruction}",
+                idx + 1,
+                total
+            );
+            let prompt = build_task_prompt(&chunk_instruction, &chunk);
+            let (prov, out) = dispatch_prompt(&prompt, cfg_ref).await?;
+            Ok::<(String, String), String>((
+                prov,
+                format!("=== Part {} of {} ===\n{}", idx + 1, total, out),
+            ))
+        }
+    });
+    let results = futures_util::future::try_join_all(futs).await?;
+    let provider_label = results.first().map(|(p, _)| p.clone()).unwrap_or_default();
+    let partials: Vec<String> = results.into_iter().map(|(_, o)| o).collect();
 
     let merged_source = partials.join("\n\n");
     let merge_instruction = format!(

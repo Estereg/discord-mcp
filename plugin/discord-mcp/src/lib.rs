@@ -686,7 +686,7 @@ struct CenterModalState {
 
 const MAX_NOTES: usize = 120;
 const MAX_DIGESTS: usize = 30;
-const DIGEST_HARD_TIMEOUT_MS: u64 = 150_000;
+const DIGEST_HARD_TIMEOUT_MS: u64 = 300_000;
 const DIGEST_OFFLINE_TIMEOUT_MS: u64 = 90_000;
 
 thread_local! {
@@ -2399,8 +2399,8 @@ async fn start_channel_digest(channel_id: String) {
       if trimmed.is_empty() {
          continue;
       }
-      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 4_000));
-      if transcript.len() + line.len() > 220_000 {
+      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 2_000));
+      if transcript.len() + line.len() > 120_000 {
          break;
       }
       transcript.push_str(&line);
