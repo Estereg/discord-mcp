@@ -185,17 +185,14 @@ fn candidates_for(name: &str) -> Vec<String> {
 
 pub fn is_executable_file(p: &Path) -> bool {
     let Ok(meta) = fs::metadata(p) else { return false; };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
     }
     #[cfg(windows)]
     {
-        true
+        meta.is_file()
     }
 }
 
