@@ -19,11 +19,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Lint with clippy
         working-directory: crates/discord-mcp-host
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Check formatting
+        working-directory: crates/discord-mcp-host
+        run: cargo fmt -- --check
 
       - name: Run unit and integration tests
         working-directory: crates/discord-mcp-host

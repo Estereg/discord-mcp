@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SUNBIRD_REPO="${SUNBIRD_REPO:-$ROOT/sunbird-repo}"
+if [ -n "${SUNBIRD_REPO:-}" ]; then
+  SUNBIRD_REPO="$SUNBIRD_REPO"
+elif [ -d "$ROOT/sunbird-repo" ]; then
+  SUNBIRD_REPO="$ROOT/sunbird-repo"
+elif [ -d "$ROOT/../sunbird-orca/sunbird-repo" ]; then
+  SUNBIRD_REPO="$ROOT/../sunbird-orca/sunbird-repo"
+else
+  echo "SUNBIRD_REPO is not set and no sibling Sunbird checkout was found." >&2
+  exit 1
+fi
 PLUGIN_DIR="$ROOT/plugin/discord-mcp"
 SHIM_DIR="$ROOT/scripts/wasm-opt-shim-bin"
 mkdir -p "$SHIM_DIR" "$ROOT/dist"
@@ -28,8 +37,12 @@ EOF
   export PATH="$SHIM_DIR:$PATH"
 fi
 
-cargo run --manifest-path "$SUNBIRD_REPO/Cargo.toml" -p plugin-pack -- \
-  "$PLUGIN_DIR" --out "$ROOT/dist"
+PLUGIN_WORKSPACE_DIR="$SUNBIRD_REPO/plugins/discord-mcp"
+mkdir -p "$PLUGIN_WORKSPACE_DIR/src"
+cp -f "$PLUGIN_DIR/Cargo.toml" "$PLUGIN_WORKSPACE_DIR/Cargo.toml"
+cp -a "$PLUGIN_DIR/src/." "$PLUGIN_WORKSPACE_DIR/src/"
+
+(cd "$SUNBIRD_REPO" && cargo run --release -p plugin-pack -- plugins/discord-mcp --out "$ROOT/dist")
 
 if [ -f "$HOME/.local/share/sunbird/libphoenix.so" ]; then
   python3 - "$ROOT/dist/discord-mcp.wasm" <<'PY'
