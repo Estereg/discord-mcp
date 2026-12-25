@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use crate::platform::{config_dir, home_dir, protect_secret_file};
+use crate::platform::{config_dir, home_dir, write_secret_file};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiConfig {
@@ -56,24 +56,96 @@ struct AdapterSpec {
 }
 
 const ADAPTERS: &[AdapterSpec] = &[
-    AdapterSpec { name: "antigravity", label: "Antigravity [CLI]", kind: "cli" },
-    AdapterSpec { name: "antigravity-desktop", label: "Antigravity [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "codex", label: "OpenAI Codex [CLI]", kind: "cli" },
-    AdapterSpec { name: "codex-desktop", label: "OpenAI Codex [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "claude", label: "Claude Code [CLI]", kind: "cli" },
-    AdapterSpec { name: "claude-desktop", label: "Claude [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "opencode", label: "OpenCode [CLI]", kind: "cli" },
-    AdapterSpec { name: "opencode-desktop", label: "OpenCode [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "gemini", label: "Gemini [CLI]", kind: "cli" },
-    AdapterSpec { name: "ollama", label: "Ollama [CLI]", kind: "cli" },
-    AdapterSpec { name: "ollama-desktop", label: "Ollama [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "orca", label: "Orca [CLI]", kind: "cli" },
-    AdapterSpec { name: "orca-desktop", label: "Orca [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "t3", label: "T3 Code [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "cursor-cli", label: "Cursor Agent [CLI]", kind: "cli" },
-    AdapterSpec { name: "cursor", label: "Cursor [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "windsurf", label: "Windsurf [Desktop]", kind: "desktop" },
-    AdapterSpec { name: "vscode", label: "VS Code [Desktop]", kind: "desktop" },
+    AdapterSpec {
+        name: "antigravity",
+        label: "Antigravity [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "antigravity-desktop",
+        label: "Antigravity [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "codex",
+        label: "OpenAI Codex [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "codex-desktop",
+        label: "OpenAI Codex [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "claude",
+        label: "Claude Code [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "claude-desktop",
+        label: "Claude [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "opencode",
+        label: "OpenCode [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "opencode-desktop",
+        label: "OpenCode [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "gemini",
+        label: "Gemini [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "ollama",
+        label: "Ollama [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "ollama-desktop",
+        label: "Ollama [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "orca",
+        label: "Orca [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "orca-desktop",
+        label: "Orca [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "t3",
+        label: "T3 Code [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "cursor-cli",
+        label: "Cursor Agent [CLI]",
+        kind: "cli",
+    },
+    AdapterSpec {
+        name: "cursor",
+        label: "Cursor [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "windsurf",
+        label: "Windsurf [Desktop]",
+        kind: "desktop",
+    },
+    AdapterSpec {
+        name: "vscode",
+        label: "VS Code [Desktop]",
+        kind: "desktop",
+    },
 ];
 
 fn normalize_alias(name: &str) -> &str {
@@ -108,75 +180,189 @@ fn candidates_for(name: &str) -> Vec<String> {
     match name {
         "antigravity" => {
             push_env(&mut out, "AGY_BIN");
-            out.extend([j(&[".local", "bin", "agy"]), j(&["AppData", "Local", "Programs", "Antigravity", "agy.exe"]), "agy".into(), "agy.exe".into()]);
+            out.extend([
+                j(&["AppData", "Local", "agy", "bin", "agy.exe"]),
+                j(&[".local", "bin", "agy"]),
+                j(&["AppData", "Local", "Programs", "Antigravity", "agy.exe"]),
+                "agy".into(),
+                "agy.exe".into(),
+            ]);
         }
         "antigravity-desktop" => {
             push_env(&mut out, "ANTIGRAVITY_DESKTOP_BIN");
-            out.extend(["/usr/bin/antigravity".into(), "/opt/antigravity/antigravity".into(), j(&["AppData", "Local", "Programs", "Antigravity", "Antigravity.exe"]), "antigravity".into()]);
+            out.extend([
+                "/usr/bin/antigravity".into(),
+                "/opt/antigravity/antigravity".into(),
+                j(&[
+                    "AppData",
+                    "Local",
+                    "Programs",
+                    "Antigravity",
+                    "Antigravity.exe",
+                ]),
+                "antigravity".into(),
+            ]);
         }
         "codex" => {
             push_env(&mut out, "CODEX_BIN");
-            out.extend([j(&[".local", "bin", "codex"]), j(&[".codex", "packages", "standalone", "current", "bin", "codex"]), "codex".into(), "codex.exe".into(), "codex.cmd".into()]);
+            out.extend([
+                j(&[".local", "bin", "codex"]),
+                j(&[
+                    ".codex",
+                    "packages",
+                    "standalone",
+                    "current",
+                    "bin",
+                    "codex",
+                ]),
+                "codex".into(),
+                "codex.exe".into(),
+                "codex.cmd".into(),
+            ]);
         }
         "codex-desktop" => {
             push_env(&mut out, "CODEX_DESKTOP_BIN");
-            out.extend(["/usr/bin/codex-desktop".into(), j(&["AppData", "Local", "Programs", "Codex", "Codex.exe"]), "codex-desktop".into()]);
+            out.extend([
+                "/usr/bin/codex-desktop".into(),
+                j(&["AppData", "Local", "Programs", "Codex", "Codex.exe"]),
+                "codex-desktop".into(),
+            ]);
         }
         "claude" => {
             push_env(&mut out, "CLAUDE_BIN");
-            out.extend([j(&[".local", "bin", "claude"]), j(&[".claude", "local", "claude"]), "claude".into(), "claude.exe".into(), "claude.cmd".into()]);
+            out.extend([
+                j(&[".local", "bin", "claude"]),
+                j(&[".claude", "local", "claude"]),
+                "claude".into(),
+                "claude.exe".into(),
+                "claude.cmd".into(),
+            ]);
         }
         "claude-desktop" => {
             push_env(&mut out, "CLAUDE_DESKTOP_BIN");
-            out.extend(["/usr/bin/claude-desktop".into(), j(&["AppData", "Local", "AnthropicClaude", "claude.exe"]), "claude-desktop".into()]);
+            out.extend([
+                "/usr/bin/claude-desktop".into(),
+                j(&["AppData", "Local", "AnthropicClaude", "claude.exe"]),
+                "claude-desktop".into(),
+            ]);
         }
         "opencode" => {
             push_env(&mut out, "OPENCODE_BIN");
-            out.extend([j(&[".opencode", "bin", "opencode"]), j(&[".local", "bin", "opencode"]), "opencode".into(), "opencode.exe".into()]);
+            out.extend([
+                j(&[".opencode", "bin", "opencode"]),
+                j(&[".opencode", "bin", "opencode.exe"]),
+                j(&[".local", "bin", "opencode"]),
+                "opencode".into(),
+                "opencode.exe".into(),
+            ]);
         }
         "opencode-desktop" => {
             push_env(&mut out, "OPENCODE_DESKTOP_BIN");
-            out.extend(["/usr/bin/opencode-desktop".into(), j(&["AppData", "Local", "Programs", "OpenCode", "OpenCode.exe"]), "opencode-desktop".into()]);
+            out.extend([
+                "/usr/bin/opencode-desktop".into(),
+                j(&["AppData", "Local", "Programs", "OpenCode", "OpenCode.exe"]),
+                "opencode-desktop".into(),
+            ]);
         }
         "gemini" => {
             push_env(&mut out, "GEMINI_BIN");
-            out.extend([j(&[".local", "bin", "gemini"]), "gemini".into(), "gemini.cmd".into(), "gemini.exe".into()]);
+            out.extend([
+                j(&[".local", "bin", "gemini"]),
+                "gemini".into(),
+                "gemini.cmd".into(),
+                "gemini.exe".into(),
+            ]);
         }
         "ollama" => {
             push_env(&mut out, "OLLAMA_BIN");
-            out.extend(["/usr/local/bin/ollama".into(), "/usr/bin/ollama".into(), j(&["AppData", "Local", "Programs", "Ollama", "ollama.exe"]), "ollama".into(), "ollama.exe".into()]);
+            out.extend([
+                "/usr/local/bin/ollama".into(),
+                "/usr/bin/ollama".into(),
+                j(&["AppData", "Local", "Programs", "Ollama", "ollama.exe"]),
+                "ollama".into(),
+                "ollama.exe".into(),
+            ]);
         }
         "ollama-desktop" => {
             push_env(&mut out, "OLLAMA_DESKTOP_BIN");
-            out.extend([j(&["AppData", "Local", "Programs", "Ollama", "ollama app.exe"]), "ollama-app".into()]);
+            out.extend([
+                j(&["AppData", "Local", "Programs", "Ollama", "ollama app.exe"]),
+                "ollama-app".into(),
+            ]);
         }
         "orca" => {
             push_env(&mut out, "ORCA_BIN");
-            out.extend([j(&[".config", "orca", "linux-orca-cli-shim", "orca"]), j(&[".local", "bin", "orca"]), j(&["AppData", "Local", "orca", "orca.exe"]), "orca".into(), "orca.exe".into(), "orca.cmd".into()]);
+            out.extend([
+                j(&[".config", "orca", "linux-orca-cli-shim", "orca"]),
+                j(&[".local", "bin", "orca"]),
+                j(&["AppData", "Local", "orca", "orca.exe"]),
+                "orca".into(),
+                "orca.exe".into(),
+                "orca.cmd".into(),
+            ]);
         }
         "orca-desktop" => {
             push_env(&mut out, "ORCA_DESKTOP_BIN");
-            out.extend(["/opt/stably-orca/orca-ide".into(), "/usr/bin/orca-ide".into(), j(&["AppData", "Local", "Programs", "Orca", "Orca.exe"]), "orca-ide".into()]);
+            out.extend([
+                "/opt/stably-orca/orca-ide".into(),
+                "/usr/bin/orca-ide".into(),
+                j(&["AppData", "Local", "Programs", "Orca", "Orca.exe"]),
+                "orca-ide".into(),
+            ]);
         }
         "t3" => {
             push_env(&mut out, "T3_BIN");
-            out.extend(["/opt/t3code-nightly-bin/t3code".into(), "/opt/t3code/t3code".into(), "/usr/bin/t3code".into(), "/usr/bin/t3".into(), j(&["AppData", "Local", "Programs", "T3 Code", "T3 Code.exe"]), "t3".into(), "t3code".into()]);
+            out.extend([
+                "/opt/t3code-nightly-bin/t3code".into(),
+                "/opt/t3code/t3code".into(),
+                "/usr/bin/t3code".into(),
+                "/usr/bin/t3".into(),
+                j(&["AppData", "Local", "Programs", "T3 Code", "T3 Code.exe"]),
+                "t3".into(),
+                "t3code".into(),
+            ]);
         }
         "cursor-cli" => {
             push_env(&mut out, "CURSOR_AGENT_BIN");
-            out.extend([j(&[".local", "bin", "cursor-agent"]), "cursor-agent".into(), "cursor-agent.exe".into()]);
+            out.extend([
+                j(&[".local", "bin", "cursor-agent"]),
+                j(&[".local", "bin", "cursor-agent.exe"]),
+                "cursor-agent".into(),
+                "cursor-agent.exe".into(),
+            ]);
         }
         "cursor" => {
             push_env(&mut out, "CURSOR_BIN");
-            out.extend(["/usr/bin/cursor".into(), "/usr/local/bin/cursor".into(), j(&["AppData", "Local", "Programs", "cursor", "Cursor.exe"]), "cursor".into()]);
+            out.extend([
+                "/usr/bin/cursor".into(),
+                "/usr/local/bin/cursor".into(),
+                j(&["AppData", "Local", "Programs", "cursor", "Cursor.exe"]),
+                "cursor".into(),
+            ]);
         }
         "windsurf" => {
             push_env(&mut out, "WINDSURF_BIN");
-            out.extend(["/usr/bin/windsurf".into(), j(&["AppData", "Local", "Programs", "Windsurf", "Windsurf.exe"]), "windsurf".into()]);
+            out.extend([
+                "/usr/bin/windsurf".into(),
+                j(&["AppData", "Local", "Programs", "Windsurf", "Windsurf.exe"]),
+                "windsurf".into(),
+            ]);
         }
         "vscode" => {
             push_env(&mut out, "VSCODE_BIN");
-            out.extend(["/usr/bin/code".into(), "/usr/local/bin/code".into(), j(&["AppData", "Local", "Programs", "Microsoft VS Code", "Code.exe"]), "code".into(), "code.cmd".into()]);
+            out.extend([
+                "/usr/bin/code".into(),
+                "/usr/local/bin/code".into(),
+                j(&[
+                    "AppData",
+                    "Local",
+                    "Programs",
+                    "Microsoft VS Code",
+                    "Code.exe",
+                ]),
+                "code".into(),
+                "code.cmd".into(),
+            ]);
         }
         _ => {}
     }
@@ -184,7 +370,9 @@ fn candidates_for(name: &str) -> Vec<String> {
 }
 
 pub fn is_executable_file(p: &Path) -> bool {
-    let Ok(meta) = fs::metadata(p) else { return false; };
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -247,8 +435,7 @@ pub fn save_ai_config(cfg: &AiConfig) -> AiConfig {
     let _ = fs::create_dir_all(&dir);
     let p = dir.join("ai-config.json");
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(&p, format!("{json}\n"));
-        protect_secret_file(&p);
+        write_secret_file(&p, &format!("{json}\n"));
     }
     cfg.clone()
 }
@@ -274,12 +461,16 @@ pub fn list_installed_providers() -> Vec<ProviderStatus> {
         label: "Custom executable / .exe / script",
         kind: "custom",
         installed: custom_resolved.is_some(),
-        bin: if cfg.custom_bin.is_empty() { None } else { Some(cfg.custom_bin) },
+        bin: if cfg.custom_bin.is_empty() {
+            None
+        } else {
+            Some(cfg.custom_bin)
+        },
     });
     out
 }
 
-pub fn parse_arg_template(template: &str, prompt: &str) -> Vec<String> {
+pub fn parse_arg_template(template: &str, prompt: &str, model: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -302,6 +493,9 @@ pub fn parse_arg_template(template: &str, prompt: &str) -> Vec<String> {
                         cur = cur.replace("{prompt}", prompt);
                         used_placeholder = true;
                     }
+                    if cur.contains("{model}") {
+                        cur = cur.replace("{model}", model);
+                    }
                     tokens.push(std::mem::take(&mut cur));
                 }
             }
@@ -313,12 +507,107 @@ pub fn parse_arg_template(template: &str, prompt: &str) -> Vec<String> {
             cur = cur.replace("{prompt}", prompt);
             used_placeholder = true;
         }
+        if cur.contains("{model}") {
+            cur = cur.replace("{model}", model);
+        }
         tokens.push(cur);
     }
     if !used_placeholder && !prompt.is_empty() {
         tokens.push(prompt.to_owned());
     }
     tokens
+}
+
+#[cfg(windows)]
+fn windows_quote(value: &str) -> String {
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c == '"') {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    } else {
+        value.to_owned()
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_script(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("cmd" | "bat" | "ps1")
+    )
+}
+
+fn tokio_command_for_provider(bin: &Path, args: &[String]) -> Command {
+    #[cfg(windows)]
+    if is_windows_script(bin) {
+        let mut cmd = Command::new(
+            if bin
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+            {
+                "powershell.exe"
+            } else {
+                "cmd.exe"
+            },
+        );
+        if bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+        {
+            cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+            cmd.arg(bin);
+            cmd.args(args);
+        } else {
+            let command_line = std::iter::once(windows_quote(&bin.to_string_lossy()))
+                .chain(args.iter().map(|arg| windows_quote(arg)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            cmd.args(["/D", "/S", "/C"]);
+            cmd.arg(command_line);
+        }
+        return cmd;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd
+}
+
+fn std_command_for_provider(bin: &Path, args: &[String]) -> std::process::Command {
+    #[cfg(windows)]
+    if is_windows_script(bin) {
+        let mut cmd = if bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+        {
+            std::process::Command::new("powershell.exe")
+        } else {
+            std::process::Command::new("cmd.exe")
+        };
+        if bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+        {
+            cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+            cmd.arg(bin);
+            cmd.args(args);
+        } else {
+            let command_line = std::iter::once(windows_quote(&bin.to_string_lossy()))
+                .chain(args.iter().map(|arg| windows_quote(arg)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            cmd.args(["/D", "/S", "/C"]);
+            cmd.arg(command_line);
+        }
+        return cmd;
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    cmd
 }
 
 pub fn build_task_prompt(instruction: &str, original_content: &str) -> String {
@@ -332,15 +621,26 @@ pub fn build_task_prompt(instruction: &str, original_content: &str) -> String {
     )
 }
 
-async fn run_exec(bin: &Path, args: &[String], stdin_text: Option<&str>, timeout_secs: u64) -> Result<String, String> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .current_dir(env::temp_dir())
+async fn run_exec(
+    bin: &Path,
+    args: &[String],
+    stdin_text: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let mut cmd = tokio_command_for_provider(bin, args);
+    cmd.current_dir(env::temp_dir())
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() });
+        .stdin(if stdin_text.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
 
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", bin.display()))?;
     if let Some(input) = stdin_text {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(input.as_bytes()).await;
@@ -365,46 +665,86 @@ async fn run_exec(bin: &Path, args: &[String], stdin_text: Option<&str>, timeout
     }
 }
 
-async fn run_single(provider: &str, prompt: &str, cfg: &AiConfig) -> Result<(String, String), String> {
-    let bin = resolve_provider_bin(provider, &cfg.custom_bin)
-        .ok_or_else(|| format!("{provider}: executable not found"))?;
+async fn run_single(
+    provider: &str,
+    prompt: &str,
+    cfg: &AiConfig,
+) -> Result<(String, String), String> {
     let spec = ADAPTERS.iter().find(|s| s.name == provider);
     let mode = cfg.exec_mode.as_str();
+
+    if !matches!(mode, "auto" | "cli" | "stdin" | "desktop") {
+        return Err(format!("{provider}: unsupported execution mode '{mode}'"));
+    }
+    if mode == "stdin" && provider != "custom" {
+        return Err(format!(
+            "{provider}: stdin mode is only supported for custom executables"
+        ));
+    }
+    if mode == "desktop" && spec.is_some_and(|s| s.kind == "cli") {
+        return Err(format!(
+            "{provider}: desktop mode requires a desktop provider"
+        ));
+    }
+    let bin = resolve_provider_bin(provider, &cfg.custom_bin)
+        .ok_or_else(|| format!("{provider}: executable not found"))?;
 
     if mode == "desktop" || (mode == "auto" && spec.is_some_and(|s| s.kind == "desktop")) {
         let args = if cfg.custom_args.is_empty() {
             Vec::new()
         } else {
-            parse_arg_template(&cfg.custom_args, prompt)
+            parse_arg_template(&cfg.custom_args, prompt, &cfg.default_model)
         };
-        let child = std::process::Command::new(&bin)
-            .args(&args)
+        let child = std_command_for_provider(&bin, &args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("{provider}: {e}"))?;
-        let label = spec.map(|s| s.label.to_owned()).unwrap_or_else(|| bin.file_name().unwrap_or_default().to_string_lossy().into_owned());
-        return Ok((label.clone(), format!("Launched {label} (PID {}). Prompt queued for MCP review.", child.id())));
+        let label = spec.map(|s| s.label.to_owned()).unwrap_or_else(|| {
+            bin.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        return Ok((
+            label.clone(),
+            format!(
+                "Launched {label} (PID {}). Prompt queued for MCP review.",
+                child.id()
+            ),
+        ));
     }
 
     match provider {
         "custom" => {
-            let label = bin.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let label = bin
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             if mode == "stdin" {
-                let args = parse_arg_template(&cfg.custom_args, "");
+                let args = parse_arg_template(&cfg.custom_args, "", &cfg.default_model);
                 let out = run_exec(&bin, &args, Some(prompt), 60).await?;
-                if out.is_empty() { return Err("custom(stdin): empty output".into()); }
+                if out.is_empty() {
+                    return Err("custom(stdin): empty output".into());
+                }
                 Ok((label, out))
             } else {
-                let args = parse_arg_template(&cfg.custom_args, prompt);
+                let args = parse_arg_template(&cfg.custom_args, prompt, &cfg.default_model);
                 let out = run_exec(&bin, &args, None, 60).await?;
-                if out.is_empty() { return Err("custom: empty output".into()); }
+                if out.is_empty() {
+                    return Err("custom: empty output".into());
+                }
                 Ok((label, out))
             }
         }
         "antigravity" => {
-            let mut args = vec!["--disable-slash-commands".into(), "--output-format".into(), "text".into()];
+            let mut args = vec![
+                "--disable-slash-commands".into(),
+                "--output-format".into(),
+                "text".into(),
+            ];
             if !cfg.default_model.is_empty() {
                 args.push("--model".into());
                 args.push(cfg.default_model.clone());
@@ -412,7 +752,9 @@ async fn run_single(provider: &str, prompt: &str, cfg: &AiConfig) -> Result<(Str
             args.push("--print".into());
             args.push(prompt.to_owned());
             let out = run_exec(&bin, &args, None, 60).await?;
-            if out.is_empty() { return Err("antigravity: empty output".into()); }
+            if out.is_empty() {
+                return Err("antigravity: empty output".into());
+            }
             Ok(("Antigravity".into(), out))
         }
         "codex" => {
@@ -421,7 +763,7 @@ async fn run_single(provider: &str, prompt: &str, cfg: &AiConfig) -> Result<(Str
                 "exec".into(),
                 "--skip-git-repo-check".into(),
                 "--ephemeral".into(),
-                "-s".into(),
+                "--sandbox".into(),
                 "read-only".into(),
                 "-o".into(),
                 tmp.to_string_lossy().into_owned(),
@@ -430,26 +772,50 @@ async fn run_single(provider: &str, prompt: &str, cfg: &AiConfig) -> Result<(Str
                 args.push("-m".into());
                 args.push(cfg.default_model.clone());
             }
-            args.push(prompt.to_owned());
-            let res = run_exec(&bin, &args, None, 60).await;
-            let text = fs::read_to_string(&tmp).ok().map(|s| s.trim().to_owned()).unwrap_or_default();
+            let res = run_exec(&bin, &args, Some(prompt), 60).await;
+            let text = fs::read_to_string(&tmp)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
             let _ = fs::remove_file(&tmp);
             match res {
                 Ok(stdout) => {
                     let final_text = if !text.is_empty() { text } else { stdout };
-                    if final_text.is_empty() { Err("codex: empty output".into()) } else { Ok(("Codex".into(), final_text)) }
+                    if final_text.is_empty() {
+                        Err("codex: empty output".into())
+                    } else {
+                        Ok(("Codex".into(), final_text))
+                    }
                 }
                 Err(e) => Err(format!("codex: {e}")),
             }
         }
         "claude" => {
-            let out = run_exec(&bin, &["-p".into(), prompt.to_owned()], None, 60).await?;
-            if out.is_empty() { return Err("claude: empty output".into()); }
+            let mut args = Vec::new();
+            if !cfg.default_model.is_empty() {
+                args.push("--model".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push("-p".into());
+            args.insert(0, "--input-format".into());
+            args.insert(1, "text".into());
+            let out = run_exec(&bin, &args, Some(prompt), 60).await?;
+            if out.is_empty() {
+                return Err("claude: empty output".into());
+            }
             Ok(("Claude Code".into(), out))
         }
         "cursor-cli" => {
-            let out = run_exec(&bin, &["-p".into(), prompt.to_owned()], None, 60).await?;
-            if out.is_empty() { return Err("cursor-cli: empty output".into()); }
+            let mut args = vec!["-p".into()];
+            if !cfg.default_model.is_empty() {
+                args.push("--model".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push(prompt.to_owned());
+            let out = run_exec(&bin, &args, None, 60).await?;
+            if out.is_empty() {
+                return Err("cursor-cli: empty output".into());
+            }
             Ok(("Cursor Agent".into(), out))
         }
         "opencode" => {
@@ -460,36 +826,82 @@ async fn run_single(provider: &str, prompt: &str, cfg: &AiConfig) -> Result<(Str
             }
             args.push(prompt.to_owned());
             let out = run_exec(&bin, &args, None, 60).await?;
-            if out.is_empty() { return Err("opencode: empty output".into()); }
+            if out.is_empty() {
+                return Err("opencode: empty output".into());
+            }
             Ok(("OpenCode".into(), out))
         }
         "gemini" => {
-            let out = run_exec(&bin, &["-p".into(), prompt.to_owned()], None, 60).await?;
-            if out.is_empty() { return Err("gemini: empty output".into()); }
+            let mut args = Vec::new();
+            if !cfg.default_model.is_empty() {
+                args.push("-m".into());
+                args.push(cfg.default_model.clone());
+            }
+            args.push("-p".into());
+            args.push("".into());
+            let out = run_exec(&bin, &args, Some(prompt), 60).await?;
+            if out.is_empty() {
+                return Err("gemini: empty output".into());
+            }
             Ok(("Gemini CLI".into(), out))
         }
         "ollama" => {
-            let model = if cfg.default_model.is_empty() { "llama3.2" } else { &cfg.default_model };
-            let out = run_exec(&bin, &["run".into(), model.to_owned(), prompt.to_owned()], None, 60).await?;
-            if out.is_empty() { return Err("ollama: empty output".into()); }
+            let model = if cfg.default_model.is_empty() {
+                "llama3.2"
+            } else {
+                &cfg.default_model
+            };
+            let out = run_exec(
+                &bin,
+                &["run".into(), model.to_owned(), prompt.to_owned()],
+                None,
+                60,
+            )
+            .await?;
+            if out.is_empty() {
+                return Err("ollama: empty output".into());
+            }
             Ok((format!("Ollama ({model})"), out))
         }
         "orca" => {
-            let _ = run_exec(&bin, &["status".into()], None, 8).await?;
-            Ok(("Orca".into(), "Orca active. Prompt queued for MCP (discord_ai_tasks).".into()))
+            Err("orca: the CLI controls an Orca workspace but does not expose a documented text-completion command; select Orca Desktop or configure a supported CLI provider".into())
         }
         _ => Err(format!("Unsupported provider: {provider}")),
     }
 }
 
-pub async fn run_ai_task(instruction: &str, original_content: &str, overrides: AiConfig) -> Result<(String, String), String> {
+pub async fn run_ai_task(
+    instruction: &str,
+    original_content: &str,
+    overrides: AiConfig,
+) -> Result<(String, String), String> {
     let saved = load_ai_config();
     let cfg = AiConfig {
-        provider: if !overrides.provider.is_empty() { overrides.provider.to_lowercase() } else { saved.provider },
-        custom_bin: if !overrides.custom_bin.is_empty() { overrides.custom_bin } else { saved.custom_bin },
-        custom_args: if !overrides.custom_args.is_empty() { overrides.custom_args } else { saved.custom_args },
-        exec_mode: if !overrides.exec_mode.is_empty() { overrides.exec_mode.to_lowercase() } else { saved.exec_mode },
-        default_model: if !overrides.default_model.is_empty() { overrides.default_model } else { saved.default_model },
+        provider: if !overrides.provider.is_empty() {
+            overrides.provider.to_lowercase()
+        } else {
+            saved.provider
+        },
+        custom_bin: if !overrides.custom_bin.is_empty() {
+            overrides.custom_bin
+        } else {
+            saved.custom_bin
+        },
+        custom_args: if !overrides.custom_args.is_empty() {
+            overrides.custom_args
+        } else {
+            saved.custom_args
+        },
+        exec_mode: if !overrides.exec_mode.is_empty() {
+            overrides.exec_mode.to_lowercase()
+        } else {
+            saved.exec_mode
+        },
+        default_model: if !overrides.default_model.is_empty() {
+            overrides.default_model
+        } else {
+            saved.default_model
+        },
     };
     let prompt = build_task_prompt(instruction, original_content);
     let preferred = normalize_alias(cfg.provider.trim());
@@ -503,9 +915,24 @@ pub async fn run_ai_task(instruction: &str, original_content: &str, overrides: A
         order.push("custom");
     }
     order.extend([
-        "antigravity", "codex", "claude", "cursor-cli", "gemini", "opencode", "ollama", "orca",
-        "antigravity-desktop", "codex-desktop", "claude-desktop", "opencode-desktop", "ollama-desktop",
-        "orca-desktop", "t3", "cursor", "windsurf", "vscode",
+        "antigravity",
+        "codex",
+        "claude",
+        "cursor-cli",
+        "gemini",
+        "opencode",
+        "ollama",
+        "orca",
+        "antigravity-desktop",
+        "codex-desktop",
+        "claude-desktop",
+        "opencode-desktop",
+        "ollama-desktop",
+        "orca-desktop",
+        "t3",
+        "cursor",
+        "windsurf",
+        "vscode",
     ]);
 
     let mut errs = Vec::new();
@@ -518,7 +945,11 @@ pub async fn run_ai_task(instruction: &str, original_content: &str, overrides: A
             Err(e) => errs.push(e),
         }
     }
-    Err(if errs.is_empty() { "No AI provider executable found".into() } else { errs.join(" | ") })
+    Err(if errs.is_empty() {
+        "No AI provider executable found".into()
+    } else {
+        errs.join(" | ")
+    })
 }
 
 #[cfg(test)]
@@ -527,8 +958,15 @@ mod tests {
 
     #[test]
     fn parses_quoted_templates() {
-        assert_eq!(parse_arg_template("--print \"{prompt}\"", "hello world"), vec!["--print", "hello world"]);
-        assert_eq!(parse_arg_template("-p", "hello"), vec!["-p", "hello"]);
+        assert_eq!(
+            parse_arg_template("--print \"{prompt}\"", "hello world", ""),
+            vec!["--print", "hello world"]
+        );
+        assert_eq!(
+            parse_arg_template("-m {model} -p \"{prompt}\"", "hi", "sonnet"),
+            vec!["-m", "sonnet", "-p", "hi"]
+        );
+        assert_eq!(parse_arg_template("-p", "hello", ""), vec!["-p", "hello"]);
     }
 
     #[tokio::test]
@@ -544,5 +982,39 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_incompatible_execution_modes_before_launch() {
+        let cfg = AiConfig {
+            exec_mode: "stdin".into(),
+            ..Default::default()
+        };
+        let err = run_single("gemini", "prompt", &cfg).await.unwrap_err();
+        assert!(err.contains("stdin mode"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custom_stdin_mode_round_trips_prompt() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("discord-mcp-test-{}.sh", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "#!/bin/sh\ncat\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = run_ai_task(
+            "Reply with the final result",
+            "sample message",
+            AiConfig {
+                provider: "custom".into(),
+                custom_bin: path.to_string_lossy().into_owned(),
+                exec_mode: "stdin".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let _ = std::fs::remove_file(&path);
+        let (_, output) = result.unwrap();
+        assert!(output.contains("sample message"));
     }
 }
