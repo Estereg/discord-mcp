@@ -955,6 +955,7 @@ fn push_media_gallery(
 
    // Render proportional previews in a wrapping horizontal row (exact aspect ratio -> zero overlap/gaps)
    let mut preview_nodes = Vec::new();
+   let mut button_items: Vec<&MediaItem> = Vec::new();
    for item in &unique {
       let dims = (item.width > 0 && item.height > 0).then_some((item.width, item.height));
       if let Some((preview_url, width, height, _)) = media_preview_spec(&item.url, dims, max_w, max_h) {
@@ -967,8 +968,13 @@ fn push_media_gallery(
             }),
          ) {
             preview_nodes.push(img);
+            if item.is_video {
+               button_items.push(item);
+            }
+            continue;
          }
       }
+      button_items.push(item);
    }
    if preview_nodes.len() == 1 {
       push_tracked(root, children, preview_nodes.remove(0));
@@ -988,43 +994,45 @@ fn push_media_gallery(
       }
    }
 
-   // Compact action pill buttons below the previews to open images in Discord's fullscreen viewer or videos in browser
-   if let Ok(btn_row) = Node::create(
-      Hook::ReportDialog.into(),
-      &Component::Row(Stack {
-         gap: Space::Xs,
-         align: Align::Center,
-         wrap: true,
-      }),
-   ) {
-      let mut added = 0usize;
-      for item in &unique {
-         if links.len() >= 512 {
-            break;
+   // Only show pill buttons for videos or items that could not render an inline preview
+   if !button_items.is_empty() {
+      if let Ok(btn_row) = Node::create(
+         Hook::ReportDialog.into(),
+         &Component::Row(Stack {
+            gap: Space::Xs,
+            align: Align::Center,
+            wrap: true,
+         }),
+      ) {
+         let mut added = 0usize;
+         for item in button_items {
+            if links.len() >= 512 {
+               break;
+            }
+            let idx = links.len() as u16;
+            let is_image = !item.is_video && is_discord_media_url(&item.url);
+            links.push((item.url.clone(), is_image));
+            if let Ok(btn) = Node::create(
+               Hook::ReportLink(idx).into(),
+               &Component::Button(Button {
+                  label: item.label.clone(),
+                  icon: Some(Icon::Mana(if item.is_video {
+                     "Play".to_owned()
+                  } else {
+                     "BrowserLink".to_owned()
+                  })),
+                  style: ButtonStyle::Pill,
+                  active: false,
+                  disabled: false,
+               }),
+            ) {
+               btn_row.insert(&btn, None);
+               added += 1;
+            }
          }
-         let idx = links.len() as u16;
-         let is_image = !item.is_video && is_discord_media_url(&item.url);
-         links.push((item.url.clone(), is_image));
-         if let Ok(btn) = Node::create(
-            Hook::ReportLink(idx).into(),
-            &Component::Button(Button {
-               label: item.label.clone(),
-               icon: Some(Icon::Mana(if item.is_video {
-                  "Play".to_owned()
-               } else {
-                  "BrowserLink".to_owned()
-               })),
-               style: ButtonStyle::Pill,
-               active: false,
-               disabled: false,
-            }),
-         ) {
-            btn_row.insert(&btn, None);
-            added += 1;
+         if added > 0 {
+            push_tracked(root, children, btn_row);
          }
-      }
-      if added > 0 {
-         push_tracked(root, children, btn_row);
       }
    }
 }
