@@ -1,44 +1,53 @@
 # discord-mcp
 
-Control your running Discord Phoenix session through MCP, CLI, and AI agents on Linux and Windows without extracting or storing Discord authentication tokens.
+Control your running Discord Phoenix client through MCP, CLI, and local AI providers on Linux and Windows without extracting or storing Discord authentication tokens.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Language: Rust](https://img.shields.io/badge/Rust-100%25-orange.svg)](crates/discord-mcp-host/Cargo.toml)
 [![Platform: Linux & Windows](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-lightgrey.svg)](#compatibility)
-[![MCP: 51 Tools](https://img.shields.io/badge/MCP-51%20Tools-brightgreen.svg)](#mcp-tool-reference)
+[![MCP: 46 Tools](https://img.shields.io/badge/MCP-46%20Tools-brightgreen.svg)](#mcp-server-reference)
 
 ## Overview
 
-`discord-mcp` connects your running Discord Phoenix client (via [Sunbird](https://github.com/sunbird-tools/sunbird)) to Model Context Protocol (MCP) clients and AI coding tools, including **Claude Code**, **OpenAI Codex**, **T3 Code**, **Orca**, **Antigravity**, **OpenCode**, **Gemini CLI**, **Cursor**, **Windsurf**, **VS Code**, and **Ollama**.
+`discord-mcp` bridges a running Discord Phoenix client (via [Sunbird](https://github.com/sunbird-tools/sunbird)) to Model Context Protocol (MCP) clients, a local CLI, and inline AI actions inside Discord.
 
-Discord requests execute inside your active Discord Phoenix session through the Sunbird WASM plugin. `discord-mcp` never reads, extracts, or stores Discord authentication tokens.
+All Discord API calls execute inside your active Discord Phoenix session through the Sunbird WASM plugin. `discord-mcp` never reads, extracts, or persists Discord authentication tokens.
 
-- Official Sunbird repository: https://github.com/sunbird-tools/sunbird
-- Official Sunbird Pull Requests: https://github.com/sunbird-tools/sunbird/pulls
+- Sunbird repository: https://github.com/sunbird-tools/sunbird
+- Sunbird pull requests: https://github.com/sunbird-tools/sunbird/pulls
 
 ## Architecture
 
-Both the host binary and the Discord plugin compile from pure Rust with no Node.js runtime required:
+Both the host binary and the Discord plugin compile from Rust with no Node.js runtime required.
 
-```text
-+-----------------------------------+        stdio JSON-RPC 2.0        +-----------------------------+
-| AI Clients                        | <------------------------------> | discord-mcp mcp             |
-| Claude Code / Codex / T3 / Orca   |                                  | (51 MCP tools, Rust)        |
-+-----------------------------------+                                  +--------------+--------------+
-                                                                                      |
-                                                                                      | HTTP + Bearer token
-                                                                                      | 127.0.0.1:7842
-                                                                                      v
-+-----------------------------------+        HTTP/SSE long-poll        +-----------------------------+
-| Discord Phoenix + Sunbird         | <------------------------------> | discord-mcp bridge          |
-| discord-mcp.wasm (Rust WASM)      |                                  | (Axum HTTP/SSE + AI runner) |
-+-----------------------------------+                                  +-----------------------------+
+```mermaid
+flowchart TD
+    Client["MCP clients and CLI (Claude Code, Codex, Cursor, T3, Orca)"]
+    Host["discord-mcp mcp / cli"]
+    Bridge["discord-mcp bridge (127.0.0.1:7842 + local AI runner)"]
+    Plugin["discord-mcp.wasm (Sunbird plugin in Discord Phoenix)"]
+    Discord["Active Discord Phoenix session (REST, Gateway, SQLite cache)"]
+
+    Client <-->|"stdio JSON-RPC 2.0"| Host
+    Host <-->|"Loopback HTTP + Bearer token"| Bridge
+    Bridge <-->|"Loopback HTTP/SSE long-poll"| Plugin
+    Plugin <-->|"Sunbird component ABI"| Discord
 ```
 
-- **`crates/discord-mcp-host`** (`discord-mcp` binary): cross-platform Rust binary providing `bridge`, `mcp`, and `cli` subcommands, plus an AI runner supporting 19 official CLI and Desktop tools as well as custom executables.
-- **`plugin/discord-mcp`** (`discord-mcp.wasm` Sunbird plugin): Rust WASM component running inside Discord Phoenix with Gateway event sync, SQLite cache queries, one-click message hover actions, inline Markdown notes, and a native Discord Settings page localized in 35 languages.
+| Component | Source | Role |
+| --- | --- | --- |
+| Host binary (`discord-mcp`) | `crates/discord-mcp-host` | Runs `bridge` (Axum HTTP/SSE server and local AI runner), `mcp` (stdio JSON-RPC 2.0 server), and `cli`. |
+| Sunbird plugin (`discord-mcp.wasm`) | `plugin/discord-mcp` | Runs inside Discord Phoenix for Gateway sync, SQLite cache queries, client RPC, hover actions, channel digests, and Settings UI. |
 
-## Quick Start
+## Requirements
+
+- **Host binary**: Rust stable toolchain (Edition 2021) with Cargo.
+- **Sunbird plugin**: Discord Phoenix with Sunbird, a local Sunbird checkout (`plugin-pack`), and the `wasm32-wasip2` Rust target.
+- **Optional media tools**:
+  - Linux: `spectacle` for screenshots, `ffmpeg` for audio recording, and `pactl` (PipeWire or PulseAudio) for audio device listing and virtual microphone control.
+  - Windows 10 / 11: PowerShell for screenshots and device queries, `ffmpeg` with a DirectShow device name for audio recording, and an external virtual audio driver (such as VB-Cable) for virtual mic routing.
+
+## Installation
 
 ### Linux
 
@@ -48,7 +57,7 @@ cd discord-mcp/crates/discord-mcp-host
 cargo build --release --locked
 install -m 755 target/release/discord-mcp ~/.local/bin/discord-mcp
 
-# Start the localhost bridge (127.0.0.1:7842)
+# Start the localhost bridge on 127.0.0.1:7842
 discord-mcp bridge
 ```
 
@@ -56,7 +65,7 @@ Optional systemd user service (`~/.config/systemd/user/sunbird-orca-bridge.servi
 
 ```ini
 [Unit]
-Description=discord-mcp Local Bridge (pure Rust)
+Description=discord-mcp Local Bridge (Rust)
 After=default.target
 
 [Service]
@@ -74,7 +83,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now sunbird-orca-bridge.service
 ```
 
-### Windows (10 / 11)
+### Windows 10 / 11
 
 ```powershell
 git clone https://github.com/Estereg/discord-mcp.git
@@ -85,9 +94,7 @@ cd discord-mcp
 discord-mcp bridge
 ```
 
-### Build the Sunbird WASM Plugin
-
-Requires a local [Sunbird](https://github.com/sunbird-tools/sunbird) checkout with `plugin-pack` and the `wasm32-wasip2` target installed:
+### Build and Install the Sunbird Plugin
 
 ```bash
 # Linux
@@ -97,9 +104,14 @@ SUNBIRD_REPO=/path/to/sunbird ./scripts/build-plugin.sh --install
 .\scripts\build-plugin.ps1 -SunbirdRepo C:\path\to\sunbird -Install
 ```
 
-Enable **discord-mcp** under Discord Phoenix Settings > Sunbird and paste your local Bearer token from `~/.config/sunbird-orca/bridge.token` (or `%APPDATA%\sunbird-orca\bridge.token` on Windows).
+Enable **discord-mcp** under Discord Phoenix **Settings > Sunbird**, open **Connection > Configure**, and paste the Bearer token generated at:
 
-## MCP Client Integration
+- Linux: `~/.config/sunbird-orca/bridge.token`
+- Windows: `%APPDATA%\sunbird-orca\bridge.token`
+
+Optional environment variables (port, token override, config directory, default provider, and custom binary paths) are documented in [`.env.example`](.env.example).
+
+## MCP Client Configuration
 
 All MCP clients connect over stdio using `discord-mcp mcp`.
 
@@ -121,7 +133,7 @@ args = ["mcp"]
 
 ### T3 Code
 
-Add to `~/.t3/userdata/settings.json` on Linux (replace the command path with your installed binary path) or `%APPDATA%\T3 Code\settings.json` on Windows:
+Add to `~/.t3/userdata/settings.json` on Linux (use the installed binary path if not in `PATH`) or `%APPDATA%\T3 Code\settings.json` on Windows:
 
 ```json
 {
@@ -134,27 +146,47 @@ Add to `~/.t3/userdata/settings.json` on Linux (replace the command path with yo
 }
 ```
 
-### Orca, Cursor, Windsurf, and Other Stdio MCP Clients
+### Orca, Cursor, Windsurf, and Other Stdio Clients
 
-Configure the client's MCP server with command `discord-mcp` and args `["mcp"]`.
+Register a stdio MCP server with command `discord-mcp` and arguments `["mcp"]`.
 
-## Hover Actions, Global Language, and Inline AI Notes
+## Discord UI Features
 
-Hovering any message from another user in Discord Phoenix exposes three actions that can be toggled individually in Settings:
+All Discord interactions use native hover buttons, context menus, dialogs, and Settings controls. No slash commands are registered, so every action works in read-only channels as well.
 
-- **Translate**: translates the message in one click into your configured language (default: Spanish), preserving tone, context, and Markdown formatting.
-- **Summarize**: generates a length-adapted summary in your configured language.
-- **Ask AI**: opens a quick menu to translate, summarize, explain, or queue the message for a connected MCP client.
+### Message and Channel Actions
 
-Results render inline below the original message as a non-destructive Markdown blockquote without modifying or replacing the original text.
+- **Message hover buttons** (shown on non-empty messages from other users, each toggleable in Settings):
+  - **Translate**: translates the message into your configured language in one click.
+  - **Summarize**: generates a summary scaled to message length.
+  - **Ask AI**: opens a quick chooser for Translate, Summarize, or Explain.
+- **Message context menu (`AI`)**: right-click any message to Translate, Summarize, or Explain it.
+- **Inline notes**: message AI results render as non-destructive Markdown blockquotes below the original message (up to 120 notes cached in memory).
+- **Channel context menu (`AI: Channel Digest`)**: right-click any channel to summarize the latest 25, 50, or 100 messages into a native dialog with a **Copy** button.
 
-### Global Language Support
+### Settings Page (`Settings > Sunbird > discord-mcp`)
 
-Changing **Language** in Settings (via the dropdown or the instant **Search Languages** modal) updates the entire plugin globally:
+- **AI Provider**: `Auto`, 7 CLI text-completion providers, 10 launch-only Desktop applications, `Orca [CLI]` (informational non-completion entry), and `Custom`.
+- **Model Override**: optional model identifier passed to compatible CLI providers and custom templates.
+- **Language**: searchable picker covering **178 living languages** for AI output and **36 native UI language packs** (English fallback for remaining languages). Internal AI prompts always remain in English while instructing the model to reply in the chosen language.
+- **Channel summary messages**: choose `25`, `50`, or `100` recent messages for Channel Digest.
+- **Channels excluded from AI summaries**: comma-separated channel IDs blocked from Channel Digest requests.
+- **Hover toggles**: individual switches for Translate, Summarize, and Ask AI buttons.
+- **Custom Executable**: modal for binary path, `{prompt}` / `{model}` argument template, and execution mode (`auto`, `cli`, `stdin`, `desktop`).
+- **Connection**: modal for loopback Bridge URL and Bearer token.
+- **Bridge Status**: live dialog displaying plugin version, bridge version, connection state, uptime, active provider and model, language, and buffer counts.
+- **Gateway Event Sync**: switch controlling live forwarding of 52 Gateway events to the bridge.
 
-- **35 native UI language packs**: English, Spanish, Portuguese, French, German, Italian, Catalan, Dutch, Polish, Russian, Ukrainian, Swedish, Norwegian, Danish, Finnish, Czech/Slovak, Romanian, Hungarian, Greek, Bulgarian, Croatian/Serbian/Bosnian, Simplified Chinese, Traditional Chinese, Japanese, Korean, Arabic, Persian, Hebrew, Hindi, Bengali, Turkish, Indonesian, Malay, Vietnamese, Thai, and Tagalog/Filipino.
-- **178 living languages** supported for Translate, Summarize, Explain, and Ask AI (with automatic source detection and English UI fallback for regional or minority languages).
-- **English internal prompts**: all prompts and instructions sent internally to AI providers remain strictly in English while directing the model to write its response in your selected language.
+## AI Providers
+
+The local AI runner resolves binaries from explicit environment variables, standard install locations, and `PATH`, with `.cmd`, `.bat`, and `.ps1` launcher handling on Windows.
+
+- **Text-completion CLIs**: Antigravity (`agy`), OpenAI Codex (`codex`), Claude Code (`claude`), OpenCode (`opencode`), Gemini CLI (`gemini`), Ollama (`ollama`), and Cursor Agent (`cursor-agent`).
+- **Custom executable**: supports `argv` templates (`{prompt}`, `{model}`) and `stdin` mode.
+- **Desktop launchers (launch-only)**: Antigravity Desktop, OpenAI Codex Desktop, Claude Desktop, OpenCode Desktop, Ollama Desktop, Orca Desktop, T3 Code, Cursor, Windsurf, and VS Code. These spawn the application and return its PID without injecting prompts into the desktop UI.
+- **Orca CLI**: explicitly rejected as a text-completion provider because `orca` manages workspaces and terminals rather than prompt completion.
+
+See [`docs/provider-compatibility.md`](docs/provider-compatibility.md) for exact command lines, stdin behavior, execution mode rules, and verification status.
 
 ## CLI Usage
 
@@ -168,33 +200,46 @@ discord-mcp cli messages <channel_id> 15
 discord-mcp cli send <channel_id> "Hello from Rust"
 discord-mcp cli note <message_id> "> **[Note]** Inline annotation"
 discord-mcp cli ai-providers
+discord-mcp cli scan release 5
 discord-mcp cli screenshot fullscreen
 ```
 
-## MCP Tool Reference
+## MCP Server Reference
 
-`discord-mcp mcp` exposes **51 tools**:
+`discord-mcp mcp` implements JSON-RPC 2.0 over stdio (`protocolVersion: "2024-11-05"`) with `initialize`, `ping`, `tools/*`, `resources/*`, and `prompts/*`.
+
+### Tools (46)
 
 | Category | Tools |
 | --- | --- |
-| Account and Discovery | `discord_health`, `discord_me`, `discord_guilds`, `discord_dms`, `discord_relationships`, `discord_online_friends`, `discord_favorite_gifs`, `discord_channels`, `discord_roles`, `discord_profile`, `discord_mentions`, `discord_gif_search`, `discord_sticker_packs`, `discord_soundboard` |
-| Messaging and Threads | `discord_messages`, `discord_send`, `discord_edit`, `discord_delete`, `discord_react`, `discord_upload`, `discord_voice_message`, `discord_forward`, `discord_poll`, `discord_threads_search`, `discord_forum_post` |
-| Moderation and Search | `discord_search`, `discord_members_search`, `discord_member_edit`, `discord_role_set` |
-| Gateway and Local Cache | `discord_events`, `discord_voice_states`, `discord_inbox`, `discord_sql`, `discord_cache_stats`, `discord_cache_users` |
+| Account and discovery | `discord_health`, `discord_me`, `discord_guilds`, `discord_dms`, `discord_relationships`, `discord_online_friends`, `discord_favorite_gifs`, `discord_channels`, `discord_roles`, `discord_profile`, `discord_mentions`, `discord_gif_search`, `discord_sticker_packs`, `discord_soundboard` |
+| Messaging and threads | `discord_messages`, `discord_send`, `discord_edit`, `discord_delete`, `discord_react`, `discord_upload`, `discord_voice_message`, `discord_forward`, `discord_poll`, `discord_threads_search`, `discord_forum_post` |
+| Moderation and search | `discord_search`, `discord_scan_guilds`, `discord_members_search`, `discord_member_edit`, `discord_role_set` |
+| Gateway and local cache | `discord_events`, `discord_voice_states`, `discord_sql`, `discord_cache_stats`, `discord_cache_users` |
 | Inline AI and UI | `discord_ai_tasks`, `discord_ai_reply`, `discord_message_note`, `discord_ui_toast`, `discord_current_place`, `discord_rpc` |
-| Media and Desktop | `media_audio_devices`, `media_virtual_mic`, `media_record_audio`, `media_audio_route`, `media_video_devices`, `media_virtual_camera`, `media_capture_frame`, `media_screenshot`, `media_screencast` |
-| Orca | `orca_exec` |
+| Media and desktop | `media_audio_devices`, `media_virtual_mic`, `media_record_audio`, `media_video_devices`, `media_screenshot` |
+
+### Resources (3)
+
+- `discord://current-place`: guild and channel currently open in Discord Phoenix.
+- `discord://health`: bridge, plugin, queue, and runtime health.
+- `discord://channels/{channel_id}/messages?limit={limit}`: recent messages from an accessible channel (numeric ID validated, limit clamped to 1..100).
+
+### Prompts (2)
+
+- `channel_digest`: structured digest prompt for a channel (`channel_id`, optional `limit`, optional `focus`).
+- `message_analysis`: analysis prompt for a message (`message`, `instruction`).
 
 ## Security
 
-- **No Discord token extraction**: Discord API calls run inside the active Discord Phoenix process through Sunbird.
-- **Loopback-only binding**: the HTTP/SSE bridge binds only to `127.0.0.1` (default port `7842`), and the WASM plugin rejects non-loopback bridge URLs.
-- **Timing-safe Bearer authentication**: every route except `GET /health` requires a 256-bit random Bearer token checked with `subtle::ConstantTimeEq`. Token files use `0600` permissions on Unix and owner-only `icacls` rules on Windows.
-- **Security headers**: all responses set `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `X-Frame-Options: DENY`.
-- **Path boundary checks**: file uploads canonicalize paths and reject directory traversal or symlinks escaping allowed user directories.
-- **Prompt injection boundary**: external Discord message text passed to AI providers is explicitly framed as untrusted data.
-- **No silent provider fallback**: when a specific AI provider is selected, errors surface directly instead of silently invoking a different tool.
-- **Allowlisted Orca CLI execution**: `POST /orca/exec` only permits predefined safe command prefixes.
+- **No Discord token extraction**: Discord API calls run inside the active Discord Phoenix session through Sunbird.
+- **Loopback-only bridge**: binds exclusively to `127.0.0.1` (default port `7842`). The plugin rejects any non-loopback `bridge_url`, including authority spoofing like `http://localhost:7842@evil.com`.
+- **Constant-time Bearer authentication**: every route except `GET /health` requires a 256-bit random Bearer token verified with `subtle::ConstantTimeEq`. Secret files are written via temporary file replacement with `0600` permissions on Unix and owner-only `icacls` rules on Windows.
+- **Blocked auth routes**: `/discord/auth/*` and `*/mfa*` passthrough requests return `403 Forbidden`.
+- **Hardened HTTP headers and bounds**: responses set `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `X-Frame-Options: DENY`. Request bodies (1 MiB), AI text inputs (256 KiB), uploads (25 MiB), RPC queue (200), outbox (200), and concurrent AI jobs (4) are strictly bounded.
+- **Upload path boundary**: local file uploads normalize and canonicalize paths and reject escapes outside allowed user directories.
+- **Prompt injection boundary**: external Discord message content sent to AI providers is explicitly framed as untrusted data.
+- **No silent fallback on explicit provider**: selecting a specific provider surfaces its errors directly rather than invoking a different tool.
 
 ## Privacy and Responsible Use
 
@@ -204,11 +249,11 @@ This is an unofficial third-party integration for Discord Phoenix and Sunbird. A
 
 | Component | Linux | Windows 10 / 11 |
 | --- | --- | --- |
-| `discord-mcp` Rust host (bridge, MCP, CLI) | Verified natively | Built, linted, and tested in GitHub Actions CI |
-| `discord-mcp.wasm` Sunbird plugin | Verified natively in Discord Phoenix | Built via `scripts/build-plugin.ps1` (requires live Windows verification) |
+| `discord-mcp` Rust host | Built, tested, and verified live | Built, linted, formatted, and tested in GitHub Actions CI |
+| `discord-mcp.wasm` plugin | Built, ABI-verified, and tested live in Discord Phoenix | Build script supported via PowerShell (requires local Sunbird checkout and live Windows check) |
 | Desktop screenshots (`media_screenshot`) | `spectacle` (KDE Wayland) | PowerShell `System.Drawing` |
-| Audio recording and virtual mic | `ffmpeg` + PipeWire/`pactl` | Requires `ffmpeg` DirectShow device or virtual audio driver (e.g. VB-Cable) |
-| Virtual camera and screencast | Status reporting (`media_virtual_camera`, `media_screencast`) | Status reporting |
+| Audio recording (`media_record_audio`) | `ffmpeg` + PulseAudio / PipeWire (`wav` or `ogg`) | `ffmpeg` DirectShow with explicit `target` device name |
+| Virtual microphone (`media_virtual_mic`) | PipeWire / PulseAudio via `pactl` | Returns `501 Not Implemented` (requires external driver such as VB-Cable) |
 
 ## Testing
 
@@ -216,9 +261,10 @@ This is an unofficial third-party integration for Discord Phoenix and Sunbird. A
 ./scripts/test-all.sh
 ```
 
-Or run manually from `crates/discord-mcp-host`:
+Manual checks from `crates/discord-mcp-host`:
 
 ```bash
+cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --verbose
 cargo build --release --locked
