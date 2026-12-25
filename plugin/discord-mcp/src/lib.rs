@@ -16,6 +16,7 @@ use languages::{
 };
 use util::{
    encode_base64,
+   is_channel_blocked,
    is_loopback_url,
    truncate_utf8,
    url_encode,
@@ -110,20 +111,19 @@ const EXEC_MODE_OPTIONS: &[(&str, &str)] = &[
 ];
 
 struct Options {
-   bridge_url:           String,
-   bridge_token:         String,
-   ai_provider:          String,
-   ai_model:             String,
-   ai_custom_bin:        String,
-   ai_custom_args:       String,
-   ai_exec_mode:         String,
-   target_language:      String,
-   show_hover_translate: bool,
-   show_hover_summarize: bool,
-   show_hover_ask_ai:    bool,
-   forward_events:       bool,
-   forward_presence:     bool,
-   digest_limit:         usize,
+   bridge_url:              String,
+   bridge_token:            String,
+   ai_provider:             String,
+   ai_model:                String,
+   ai_custom_bin:           String,
+   ai_custom_args:          String,
+   ai_exec_mode:            String,
+   target_language:         String,
+   show_hover_translate:    bool,
+   show_hover_summarize:    bool,
+   show_hover_ask_ai:       bool,
+   forward_events:          bool,
+   digest_limit:            usize,
    blocked_digest_channels: String,
 }
 
@@ -158,8 +158,23 @@ impl Options {
       let ai_custom_bin = Self::get_stored_str("ai_custom_bin", &Self::get_text("ai_custom_bin", ""));
       let ai_custom_args = Self::get_stored_str("ai_custom_args", &Self::get_text("ai_custom_args", ""));
       let ai_exec_mode = Self::get_stored_str("ai_exec_mode", &Self::get_text("ai_exec_mode", "auto"));
-      let bridge_url = Self::get_stored_str("bridge_url", &Self::get_text("bridge_url", "http://127.0.0.1:7842"));
-      let bridge_token = Self::get_stored_str("bridge_token", &Self::get_text("bridge_token", ""));
+      let settings_url = Self::get_text("bridge_url", "");
+      let bridge_url = if !settings_url.trim().is_empty() {
+         settings_url.trim().to_owned()
+      } else {
+         let stored = Self::get_stored_str("bridge_url", "http://127.0.0.1:7842");
+         if stored.trim().is_empty() {
+            "http://127.0.0.1:7842".to_owned()
+         } else {
+            stored.trim().to_owned()
+         }
+      };
+      let settings_token = Self::get_text("bridge_token", "");
+      let bridge_token = if !settings_token.trim().is_empty() {
+         settings_token.trim().to_owned()
+      } else {
+         Self::get_stored_str("bridge_token", "").trim().to_owned()
+      };
       let digest_limit = Self::get_text("digest_limit", "100")
          .parse::<usize>()
          .ok()
@@ -169,17 +184,16 @@ impl Options {
       Self {
          bridge_url,
          bridge_token,
-         ai_provider:          Self::get_text("ai_provider", "auto"),
-         ai_model:             Self::get_text("ai_model", ""),
+         ai_provider:             Self::get_text("ai_provider", "auto"),
+         ai_model:                Self::get_text("ai_model", ""),
          ai_custom_bin,
          ai_custom_args,
          ai_exec_mode,
-         target_language:      valid_target,
-         show_hover_translate: Self::get_switch("show_hover_translate", true),
-         show_hover_summarize: Self::get_switch("show_hover_summarize", true),
-         show_hover_ask_ai:    Self::get_switch("show_hover_ask_ai", true),
-         forward_events:       Self::get_switch("forward_events", true),
-         forward_presence:     true,
+         target_language:         valid_target,
+         show_hover_translate:    Self::get_switch("show_hover_translate", true),
+         show_hover_summarize:    Self::get_switch("show_hover_summarize", true),
+         show_hover_ask_ai:       Self::get_switch("show_hover_ask_ai", true),
+         forward_events:          Self::get_switch("forward_events", true),
          digest_limit,
          blocked_digest_channels: Self::get_text("blocked_digest_channels", ""),
       }
@@ -239,21 +253,21 @@ fn define_settings_page() {
       },
       settings::Field {
          key: "digest_limit".into(),
-         title: "Channel summary messages".into(),
-         description: Some("Number of recent messages used by Channel Digest".into()),
+         title: ui.s_digest_limit_title.into(),
+         description: Some(ui.s_digest_limit_desc.into()),
          kind: settings::FieldKind::Basic(settings::Kind::Select(settings::Select {
             options: vec![
                settings::Choice { value: "25".into(), label: "25".into() },
                settings::Choice { value: "50".into(), label: "50".into() },
-               settings::Choice { value: "100".into(), label: "100 (maximum)".into() },
+               settings::Choice { value: "100".into(), label: ui.digest_limit_max.into() },
             ],
             default: "100".into(),
          })),
       },
       settings::Field {
          key: "blocked_digest_channels".into(),
-         title: "Channels excluded from AI summaries".into(),
-         description: Some("Comma-separated channel IDs that must never be sent to an AI provider".into()),
+         title: ui.s_blocked_channels_title.into(),
+         description: Some(ui.s_blocked_channels_desc.into()),
          kind: settings::FieldKind::Basic(settings::Kind::Text(String::new())),
       },
       settings::Field {
@@ -290,10 +304,16 @@ fn define_settings_page() {
          kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
       },
       settings::Field {
-         key: "connection_btn".into(),
-         title: ui.btn_configure.into(),
-         description: Some(format!("{}\n{}", ui.s_connection_title, ui.s_connection_desc)),
-         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
+         key: "bridge_url".into(),
+         title: ui.s_bridge_url_title.into(),
+         description: Some(ui.s_bridge_url_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Text("http://127.0.0.1:7842".into())),
+      },
+      settings::Field {
+         key: "bridge_token".into(),
+         title: ui.s_bridge_token_title.into(),
+         description: Some(ui.s_bridge_token_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Secret(String::new())),
       },
       settings::Field {
          key: "bridge_status_btn".into(),
@@ -395,11 +415,6 @@ enum Hook {
    ReportDialog = 24,
    ReportCopy = 25,
    ReportClose = 26,
-   ConnDialog = 27,
-   ConnUrlInput = 28,
-   ConnTokenInput = 29,
-   ConnSave = 30,
-   ConnCancel = 31,
 }
 
 impl From<Hook> for u32 {
@@ -435,11 +450,6 @@ impl TryFrom<u32> for Hook {
          24 => Ok(Hook::ReportDialog),
          25 => Ok(Hook::ReportCopy),
          26 => Ok(Hook::ReportClose),
-         27 => Ok(Hook::ConnDialog),
-         28 => Ok(Hook::ConnUrlInput),
-         29 => Ok(Hook::ConnTokenInput),
-         30 => Ok(Hook::ConnSave),
-         31 => Ok(Hook::ConnCancel),
          _ => Err(()),
       }
    }
@@ -473,12 +483,6 @@ struct ReportModalState {
    body:     String,
 }
 
-struct ConnModalState {
-   _mounted: Mounted,
-   url:      String,
-   token:    String,
-}
-
 const MAX_NOTES: usize = 120;
 
 thread_local! {
@@ -488,114 +492,21 @@ thread_local! {
    static TRANSLATE_MODAL: RefCell<Option<TranslateModalState>> = const { RefCell::new(None) };
    static CUSTOM_MODAL: RefCell<Option<CustomModalState>> = const { RefCell::new(None) };
    static REPORT_MODAL: RefCell<Option<ReportModalState>> = const { RefCell::new(None) };
-   static CONN_MODAL: RefCell<Option<ConnModalState>> = const { RefCell::new(None) };
 }
 
-fn open_connection_dialog() {
-   let ui = t();
-   let opts = Options::load();
-   let Ok(root) = Node::create(
-      Hook::ConnDialog.into(),
-      &Component::Column(Stack {
-         gap: Space::Sm,
-         align: Align::Stretch,
-         wrap: false,
-      }),
-   ) else {
-      return;
-   };
-   if let Ok(lbl) = Node::create(
-      Hook::ConnDialog.into(),
-      &Component::Text(Text {
-         value: ui.s_bridge_url_title.to_owned(),
-         style: TextStyle::Label,
-         color: None,
-      }),
-   ) {
-      root.insert(&lbl, None);
+fn migrate_legacy_connection_settings() {
+   if Options::get_text("bridge_token", "").trim().is_empty() {
+      let legacy = Options::get_stored_str("bridge_token", "");
+      if !legacy.trim().is_empty() {
+         let _ = settings::set("bridge_token", &settings::Value::Text(legacy.trim().to_owned()));
+      }
    }
-   if let Ok(inp) = Node::create(
-      Hook::ConnUrlInput.into(),
-      &Component::Input(Input {
-         initial: opts.bridge_url.clone(),
-         placeholder: "http://127.0.0.1:7842".to_owned(),
-         style: InputStyle::Plain,
-         multiline: false,
-      }),
-   ) {
-      root.insert(&inp, None);
-   }
-   if let Ok(lbl) = Node::create(
-      Hook::ConnDialog.into(),
-      &Component::Text(Text {
-         value: ui.s_bridge_token_title.to_owned(),
-         style: TextStyle::Label,
-         color: None,
-      }),
-   ) {
-      root.insert(&lbl, None);
-   }
-   if let Ok(inp) = Node::create(
-      Hook::ConnTokenInput.into(),
-      &Component::Input(Input {
-         initial: opts.bridge_token.clone(),
-         placeholder: ui.s_bridge_token_desc.to_owned(),
-         style: InputStyle::Plain,
-         multiline: false,
-      }),
-   ) {
-      root.insert(&inp, None);
-   }
-   let Ok(footer) = Node::create(
-      Hook::ConnDialog.into(),
-      &Component::Row(Stack {
-         gap: Space::Sm,
-         align: Align::Center,
-         wrap: false,
-      }),
-   ) else {
-      return;
-   };
-   if let Ok(cancel_btn) = Node::create(
-      Hook::ConnCancel.into(),
-      &Component::Button(Button {
-         label: ui.btn_cancel.to_owned(),
-         icon: None,
-         style: ButtonStyle::Secondary,
-         active: false,
-         disabled: false,
-      }),
-   ) {
-      footer.insert(&cancel_btn, None);
-   }
-   if let Ok(save_btn) = Node::create(
-      Hook::ConnSave.into(),
-      &Component::Button(Button {
-         label: ui.btn_save.to_owned(),
-         icon: None,
-         style: ButtonStyle::Primary,
-         active: false,
-         disabled: false,
-      }),
-   ) {
-      footer.insert(&save_btn, None);
-   }
-   if let Ok(mounted) = open_dialog(
-      &Dialog {
-         title: ui.s_connection_title.to_owned(),
-         subtitle: Some(ui.s_connection_desc.to_owned()),
-         size: DialogSize::Medium,
-      },
-      &root,
-      Some(&footer),
-   ) {
-      CONN_MODAL.with_borrow_mut(|slot| {
-         *slot = Some(ConnModalState {
-            _mounted: mounted,
-            url: opts.bridge_url,
-            token: opts.bridge_token,
-         });
-      });
+   let current_url = Options::get_text("bridge_url", "");
+   if current_url.trim().is_empty() {
+      let legacy_url = Options::get_stored_str("bridge_url", "");
+      if !legacy_url.trim().is_empty() && is_loopback_url(legacy_url.trim()) {
+         let _ = settings::set("bridge_url", &settings::Value::Text(legacy_url.trim().to_owned()));
+      }
    }
 }
 
@@ -741,13 +652,8 @@ async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String), Stri
    let ui = t();
    let lang = active_language();
    let opts = Options::load();
-   let blocked = opts
-      .blocked_digest_channels
-      .split(',')
-      .map(str::trim)
-      .any(|id| !id.is_empty() && id == channel_id);
-   if blocked {
-      return Err("Channel summaries are disabled for this channel.".to_owned());
+   if is_channel_blocked(channel_id, &opts.blocked_digest_channels) {
+      return Err(ui.err_channel_blocked.to_owned());
    }
    // Discord permits up to 100 messages per channel-history request.
    let msgs = fetch_channel_messages(channel_id, opts.digest_limit).await?;
@@ -766,7 +672,7 @@ async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String), Stri
       kept += 1;
    }
    if kept == 0 {
-      return Err("No messages found in this channel.".to_owned());
+      return Err(ui.err_no_messages.to_owned());
    }
    toast(ui.pending_digest);
    let prompt = build_channel_digest_prompt(lang);
@@ -1083,6 +989,13 @@ async fn submit_ai_task(
    pending_msg: &str,
 ) {
    let opts = Options::load();
+   if channel
+      .as_deref()
+      .is_some_and(|cid| is_channel_blocked(cid, &opts.blocked_digest_channels))
+   {
+      toast(t().err_channel_blocked);
+      return;
+   }
    let task = serde_json::json!({
       "message_id": mid.to_string(),
       "channel_id": channel,
@@ -1195,6 +1108,7 @@ fn is_full_json_event(name: &str) -> bool {
 impl Plugin for DiscordMcp {
    async fn init() -> Result<(), String> {
       define_settings_page();
+      migrate_legacy_connection_settings();
 
       let mut subs = Vec::new();
       let filter = gateway::Filter {
@@ -1306,9 +1220,6 @@ impl Plugin for DiscordMcp {
          return;
       }
       let name = payload.event();
-      if name == "PRESENCE_UPDATE" && !opts.forward_presence {
-         return;
-      }
 
       let raw_data = if is_full_json_event(&name) {
          let text = payload.json().to_text();
@@ -1362,8 +1273,8 @@ impl Plugin for DiscordMcp {
    }
 
    async fn setting_changed(key: String, value: settings::Value) {
-      if key == "target_language" {
-         if let settings::Value::Text(code) = value {
+      match (key.as_str(), value) {
+         ("target_language", settings::Value::Text(code)) => {
             if let Some(lang) = find_by_code(code.trim()) {
                if let Ok(json) = serde_json::to_string(lang.code) {
                   let _ = storage::set("last_target_lang", &json);
@@ -1371,7 +1282,17 @@ impl Plugin for DiscordMcp {
                apply_language_globally();
                toast(&format!("{} {}", t().toast_lang_updated, lang.display_label()));
             }
-         }
+         },
+         ("bridge_url", settings::Value::Text(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+               let _ = settings::set("bridge_url", &settings::Value::Text("http://127.0.0.1:7842".into()));
+            } else if !is_loopback_url(trimmed) {
+               toast(t().err_loopback_url);
+               let _ = settings::set("bridge_url", &settings::Value::Text("http://127.0.0.1:7842".into()));
+            }
+         },
+         _ => {},
       }
    }
 
@@ -1379,7 +1300,6 @@ impl Plugin for DiscordMcp {
       match key.as_str() {
          "target_language_picker" | "search_language_btn" => open_language_picker_dialog(),
          "custom_tool_btn" => open_custom_tool_dialog(),
-         "connection_btn" => open_connection_dialog(),
          "bridge_status_btn" => open_bridge_status_dialog().await,
          _ => {},
       }
@@ -1480,40 +1400,6 @@ impl Plugin for DiscordMcp {
                   toast(t().btn_copy);
                }
             });
-         },
-         (Hook::ConnDialog, UiEvent::Dismissed) | (Hook::ConnCancel, UiEvent::Press) => {
-            CONN_MODAL.with_borrow_mut(|slot| *slot = None);
-         },
-         (Hook::ConnUrlInput, UiEvent::Input(val)) => {
-            CONN_MODAL.with_borrow_mut(|slot| {
-               if let Some(st) = slot.as_mut() {
-                  st.url = val;
-               }
-            });
-         },
-         (Hook::ConnTokenInput, UiEvent::Input(val)) => {
-            CONN_MODAL.with_borrow_mut(|slot| {
-               if let Some(st) = slot.as_mut() {
-                  st.token = val;
-               }
-            });
-         },
-         (Hook::ConnSave, UiEvent::Press) => {
-            let taken = CONN_MODAL.with_borrow_mut(|slot| slot.take());
-            if let Some(st) = taken {
-               let url = st.url.trim();
-               if !url.is_empty() && !is_loopback_url(url) {
-                  toast("Bridge URL must be localhost / 127.0.0.1");
-                  return;
-               }
-               if let Ok(j) = serde_json::to_string(if url.is_empty() { "http://127.0.0.1:7842" } else { url }) {
-                  let _ = storage::set("bridge_url", &j);
-               }
-               if let Ok(j) = serde_json::to_string(st.token.trim()) {
-                  let _ = storage::set("bridge_token", &j);
-               }
-               toast(t().toast_connection_saved);
-            }
          },
          _ => {},
       }

@@ -66,6 +66,17 @@ pub fn is_loopback_url(url: &str) -> bool {
    }
 }
 
+pub fn is_channel_blocked(channel_id: &str, blocked_csv: &str) -> bool {
+   let cid = channel_id.trim();
+   if cid.is_empty() {
+      return false;
+   }
+   blocked_csv
+      .split(|c: char| c == ',' || c.is_whitespace())
+      .map(str::trim)
+      .any(|id| !id.is_empty() && id == cid)
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -102,5 +113,14 @@ mod tests {
       assert!(!is_loopback_url("http://192.168.1.10:7842"));
       assert!(!is_loopback_url("http://localhost:7842@evil.com"));
       assert!(!is_loopback_url("http://127.0.0.1:abc"));
+   }
+
+   #[test]
+   fn channel_blocklist_matches_csv_and_whitespace() {
+      assert!(is_channel_blocked("123456789012345678", "123456789012345678"));
+      assert!(is_channel_blocked("222", "111, 222 , 333"));
+      assert!(is_channel_blocked("333", "111 222\n333"));
+      assert!(!is_channel_blocked("22", "111, 222, 333"));
+      assert!(!is_channel_blocked("", "111, 222"));
    }
 }

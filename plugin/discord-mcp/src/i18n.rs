@@ -2,7 +2,6 @@
 /// All user-visible labels, settings, menus, modals, toasts, and error messages
 /// are resolved through `strings(lang_code)` so there are no scattered hardcoded strings.
 /// Internal AI prompts remain strictly in English (see `languages.rs`).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct UiStrings {
    // Settings page
@@ -79,11 +78,16 @@ pub struct UiStrings {
    pub pending_digest: &'static str,
    pub btn_copy: &'static str,
    pub btn_close: &'static str,
-   pub s_connection_title: &'static str,
-   pub s_connection_desc: &'static str,
-   pub toast_connection_saved: &'static str,
    pub s_status_title: &'static str,
    pub s_status_desc: &'static str,
+   pub s_digest_limit_title: &'static str,
+   pub s_digest_limit_desc: &'static str,
+   pub digest_limit_max: &'static str,
+   pub s_blocked_channels_title: &'static str,
+   pub s_blocked_channels_desc: &'static str,
+   pub err_channel_blocked: &'static str,
+   pub err_no_messages: &'static str,
+   pub err_loopback_url: &'static str,
 }
 
 pub const EN: UiStrings = UiStrings {
@@ -154,10 +158,16 @@ pub const EN: UiStrings = UiStrings {
    pending_digest: "Analyzing channel...",
    btn_copy: "Copy",
    btn_close: "Close",
-   s_connection_title: "Connection",
-   s_connection_desc: "Local bridge URL and Bearer token (optional)",
-   toast_connection_saved: "Connection settings saved",   s_status_title: "Bridge Status",
+   s_status_title: "Bridge Status",
    s_status_desc: "Check local bridge health, uptime, and active AI provider",
+   s_digest_limit_title: "Channel summary messages",
+   s_digest_limit_desc: "Number of recent messages used by Channel Digest",
+   digest_limit_max: "100 (maximum)",
+   s_blocked_channels_title: "Excluded channels",
+   s_blocked_channels_desc: "Comma-separated channel IDs never sent to any AI provider",
+   err_channel_blocked: "AI actions are disabled for this channel.",
+   err_no_messages: "No messages found in this channel.",
+   err_loopback_url: "Bridge URL must use 127.0.0.1 or localhost.",
 };
 
 pub const ES: UiStrings = UiStrings {
@@ -228,10 +238,16 @@ pub const ES: UiStrings = UiStrings {
    pending_digest: "Analizando canal...",
    btn_copy: "Copiar",
    btn_close: "Cerrar",
-   s_connection_title: "Conexión",
-   s_connection_desc: "URL del bridge local y token Bearer (avanzado)",
-   toast_connection_saved: "Configuración de conexión guardada",   s_status_title: "Estado del Bridge",
+   s_status_title: "Estado del Bridge",
    s_status_desc: "Ver estado del bridge local, conexión y proveedor de IA",
+   s_digest_limit_title: "Mensajes del resumen de canal",
+   s_digest_limit_desc: "Cantidad de mensajes recientes usados en Resumen del canal",
+   digest_limit_max: "100 (máximo)",
+   s_blocked_channels_title: "Canales excluidos de IA",
+   s_blocked_channels_desc: "IDs de canal separados por comas que nunca se enviarán a ningún proveedor de IA",
+   err_channel_blocked: "Las acciones de IA están desactivadas en este canal.",
+   err_no_messages: "No se encontraron mensajes en este canal.",
+   err_loopback_url: "La URL del bridge debe usar 127.0.0.1 o localhost.",
 };
 
 pub const PT: UiStrings = UiStrings {
@@ -302,10 +318,16 @@ pub const PT: UiStrings = UiStrings {
    pending_digest: "Analisando canal...",
    btn_copy: "Copiar",
    btn_close: "Fechar",
-   s_connection_title: "Conexão",
-   s_connection_desc: "URL da bridge local e token Bearer (avançado)",
-   toast_connection_saved: "Configurações de conexão salvas",   s_status_title: "Status do Bridge",
-   s_status_desc: "Ver estado do bridge local, conexão e provedor de IA",
+   s_status_title: "Status da Bridge",
+   s_status_desc: "Verificar saúde, tempo ativo e provedor de IA da bridge local",
+   s_digest_limit_title: "Mensagens do resumo do canal",
+   s_digest_limit_desc: "Número de mensagens recentes usadas no Resumo do canal",
+   digest_limit_max: "100 (máximo)",
+   s_blocked_channels_title: "Canais excluídos da IA",
+   s_blocked_channels_desc: "IDs de canal separados por vírgula que nunca serão enviados à IA",
+   err_channel_blocked: "As ações de IA estão desativadas para este canal.",
+   err_no_messages: "Nenhuma mensagem encontrada neste canal.",
+   err_loopback_url: "A URL da bridge deve usar 127.0.0.1 ou localhost.",
 };
 
 pub const FR: UiStrings = UiStrings {
@@ -376,10 +398,16 @@ pub const FR: UiStrings = UiStrings {
    pending_digest: "Analyse du salon...",
    btn_copy: "Copier",
    btn_close: "Fermer",
-   s_connection_title: "Connexion",
-   s_connection_desc: "URL du bridge local et jeton Bearer (avancé)",
-   toast_connection_saved: "Paramètres de connexion enregistrés",   s_status_title: "État du Bridge",
-   s_status_desc: "Vérifier l'état du bridge local et du fournisseur IA",
+   s_status_title: "État du Bridge",
+   s_status_desc: "Vérifier l'état, la disponibilité et le fournisseur IA du bridge local",
+   s_digest_limit_title: "Messages du résumé de salon",
+   s_digest_limit_desc: "Nombre de messages récents utilisés par le Résumé du salon",
+   digest_limit_max: "100 (maximum)",
+   s_blocked_channels_title: "Salons exclus de l'IA",
+   s_blocked_channels_desc: "IDs de salon séparés par des virgules jamais envoyés à l'IA",
+   err_channel_blocked: "Les actions IA sont désactivées pour ce salon.",
+   err_no_messages: "Aucun message trouvé dans ce salon.",
+   err_loopback_url: "L'URL du bridge doit utiliser 127.0.0.1 ou localhost.",
 };
 
 pub const DE: UiStrings = UiStrings {
@@ -450,10 +478,16 @@ pub const DE: UiStrings = UiStrings {
    pending_digest: "Analysiere Kanal...",
    btn_copy: "Kopieren",
    btn_close: "Schließen",
-   s_connection_title: "Verbindung",
-   s_connection_desc: "Lokale Bridge-URL und Bearer-Token (erweitert)",
-   toast_connection_saved: "Verbindungseinstellungen gespeichert",   s_status_title: "Bridge-Status",
-   s_status_desc: "Status der lokalen Bridge und des KI-Anbieters prüfen",
+   s_status_title: "Bridge-Status",
+   s_status_desc: "Zustand, Laufzeit und aktiven KI-Anbieter der lokalen Bridge prüfen",
+   s_digest_limit_title: "Nachrichten für Kanalzusammenfassung",
+   s_digest_limit_desc: "Anzahl aktueller Nachrichten für die Kanalzusammenfassung",
+   digest_limit_max: "100 (Maximum)",
+   s_blocked_channels_title: "Ausgeschlossene Kanäle",
+   s_blocked_channels_desc: "Kommagetrennte Kanal-IDs, die nie an einen KI-Anbieter gesendet werden",
+   err_channel_blocked: "KI-Aktionen sind für diesen Kanal deaktiviert.",
+   err_no_messages: "Keine Nachrichten in diesem Kanal gefunden.",
+   err_loopback_url: "Die Bridge-URL muss 127.0.0.1 oder localhost verwenden.",
 };
 
 pub const IT: UiStrings = UiStrings {
@@ -524,10 +558,16 @@ pub const IT: UiStrings = UiStrings {
    pending_digest: "Analisi del canale...",
    btn_copy: "Copia",
    btn_close: "Chiudi",
-   s_connection_title: "Connessione",
-   s_connection_desc: "URL del bridge locale e token Bearer (avanzato)",
-   toast_connection_saved: "Impostazioni di connessione salvate",   s_status_title: "Stato del Bridge",
-   s_status_desc: "Controlla stato del bridge locale e provider IA",
+   s_status_title: "Stato del Bridge",
+   s_status_desc: "Controlla stato, uptime e provider IA del bridge locale",
+   s_digest_limit_title: "Messaggi del riepilogo canale",
+   s_digest_limit_desc: "Numero di messaggi recenti usati dal Riepilogo canale",
+   digest_limit_max: "100 (massimo)",
+   s_blocked_channels_title: "Canali esclusi dall'IA",
+   s_blocked_channels_desc: "ID canale separati da virgola da non inviare mai all'IA",
+   err_channel_blocked: "Le azioni IA sono disattivate per questo canale.",
+   err_no_messages: "Nessun messaggio trovato in questo canale.",
+   err_loopback_url: "L'URL del bridge deve usare 127.0.0.1 o localhost.",
 };
 
 pub const RU: UiStrings = UiStrings {
@@ -598,10 +638,16 @@ pub const RU: UiStrings = UiStrings {
    pending_digest: "Анализ канала...",
    btn_copy: "Копировать",
    btn_close: "Закрыть",
-   s_connection_title: "Подключение",
-   s_connection_desc: "URL локального моста и Bearer-токен (дополнительно)",
-   toast_connection_saved: "Настройки подключения сохранены",   s_status_title: "Статус Bridge",
-   s_status_desc: "Проверить состояние локального bridge и ИИ",
+   s_status_title: "Состояние Bridge",
+   s_status_desc: "Проверить состояние, время работы и активный ИИ-провайдер локального bridge",
+   s_digest_limit_title: "Сообщений для сводки канала",
+   s_digest_limit_desc: "Количество последних сообщений для сводки канала",
+   digest_limit_max: "100 (максимум)",
+   s_blocked_channels_title: "Исключённые каналы",
+   s_blocked_channels_desc: "ID каналов через запятую, которые никогда не отправляются ИИ",
+   err_channel_blocked: "Действия ИИ отключены для этого канала.",
+   err_no_messages: "В этом канале нет сообщений.",
+   err_loopback_url: "URL bridge должен использовать 127.0.0.1 или localhost.",
 };
 
 pub const JA: UiStrings = UiStrings {
@@ -672,10 +718,16 @@ pub const JA: UiStrings = UiStrings {
    pending_digest: "チャンネル分析中...",
    btn_copy: "コピー",
    btn_close: "閉じる",
-   s_connection_title: "接続",
-   s_connection_desc: "ローカルブリッジ URL と Bearer トークン（詳細）",
-   toast_connection_saved: "接続設定を保存しました",   s_status_title: "ブリッジ状態",
-   s_status_desc: "ローカルブリッジの接続状態と AI プロバイダーを確認",
+   s_status_title: "ブリッジの状態",
+   s_status_desc: "ローカルブリッジの状態、稼働時間、使用中の AI プロバイダーを確認",
+   s_digest_limit_title: "チャンネル要約のメッセージ数",
+   s_digest_limit_desc: "チャンネル要約で使用する直近のメッセージ数",
+   digest_limit_max: "100（最大）",
+   s_blocked_channels_title: "AI 除外チャンネル",
+   s_blocked_channels_desc: "AI に送信しないチャンネル ID（カンマ区切り）",
+   err_channel_blocked: "このチャンネルでは AI アクションが無効です。",
+   err_no_messages: "このチャンネルにメッセージが見つかりません。",
+   err_loopback_url: "ブリッジ URL は 127.0.0.1 または localhost を指定してください。",
 };
 
 pub const ZH: UiStrings = UiStrings {
@@ -746,10 +798,16 @@ pub const ZH: UiStrings = UiStrings {
    pending_digest: "正在分析频道...",
    btn_copy: "复制",
    btn_close: "关闭",
-   s_connection_title: "连接",
-   s_connection_desc: "本地 Bridge 地址与 Bearer 令牌（高级）",
-   toast_connection_saved: "连接设置已保存",   s_status_title: "Bridge Status",
-   s_status_desc: "Check local bridge health, uptime, and active AI provider",
+   s_status_title: "Bridge 状态",
+   s_status_desc: "检查本地 Bridge 状态、运行时间和当前 AI 提供商",
+   s_digest_limit_title: "频道摘要消息数",
+   s_digest_limit_desc: "频道摘要使用的最近消息数量",
+   digest_limit_max: "100（最大）",
+   s_blocked_channels_title: "排除的频道",
+   s_blocked_channels_desc: "永不发送到任何 AI 提供商的频道 ID（逗号分隔）",
+   err_channel_blocked: "此频道已禁用 AI 操作。",
+   err_no_messages: "此频道中未找到消息。",
+   err_loopback_url: "Bridge URL 必须使用 127.0.0.1 或 localhost。",
 };
 
 pub const KO: UiStrings = UiStrings {
@@ -820,10 +878,16 @@ pub const KO: UiStrings = UiStrings {
    pending_digest: "채널 분석 중...",
    btn_copy: "복사",
    btn_close: "닫기",
-   s_connection_title: "연결",
-   s_connection_desc: "로컬 브리지 URL 및 Bearer 토큰 (고급)",
-   toast_connection_saved: "연결 설정이 저장되었습니다",   s_status_title: "브리지 상태",
-   s_status_desc: "로컬 브리지 연결 상태 및 AI 제공자 확인",
+   s_status_title: "브리지 상태",
+   s_status_desc: "로컬 브리지 상태, 가동 시간 및 활성 AI 공급자 확인",
+   s_digest_limit_title: "채널 요약 메시지 수",
+   s_digest_limit_desc: "채널 요약에 사용할 최근 메시지 수",
+   digest_limit_max: "100 (최대)",
+   s_blocked_channels_title: "AI 제외 채널",
+   s_blocked_channels_desc: "AI 공급자에 전송하지 않을 채널 ID (쉼표로 구분)",
+   err_channel_blocked: "이 채널에서는 AI 작업이 비활성화되어 있습니다.",
+   err_no_messages: "이 채널에 메시지가 없습니다.",
+   err_loopback_url: "브리지 URL은 127.0.0.1 또는 localhost여야 합니다.",
 };
 
 /// Resolve localized UI strings for a language code.
