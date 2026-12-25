@@ -509,20 +509,7 @@ async fn post_ai_run(Json(body): Json<Value>) -> Result<Json<Value>, (StatusCode
             .trim()
             .to_owned(),
     };
-    let image_urls: Vec<String> = body
-        .get("image_urls")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .take(4)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    match run_ai_task(&prompt, &content, overrides, &image_urls).await {
+    match run_ai_task(&prompt, &content, overrides).await {
         Ok((provider, result)) => Ok(Json(
             json!({ "ok": true, "provider": provider, "result": result }),
         )),
@@ -787,20 +774,6 @@ async fn post_ai_task(
             .to_owned(),
     };
 
-    let image_urls: Vec<String> = body
-        .get("image_urls")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .take(4)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-
     let task_id = Uuid::new_v4().to_string();
     let now = now_ms();
     let rec = AiTaskRecord {
@@ -843,7 +816,7 @@ async fn post_ai_task(
     let ai_slots = Arc::clone(&state.ai_slots);
     tokio::spawn(async move {
         let _slot = ai_slots.acquire_owned().await.ok();
-        let res = run_ai_task(&prompt, &original_content, overrides, &image_urls).await;
+        let res = run_ai_task(&prompt, &original_content, overrides).await;
         let (status, provider_opt, text_opt, err_opt, note_md) = match res {
             Ok((prov, answer)) => {
                 let full_label = if label_suffix.is_empty() {
