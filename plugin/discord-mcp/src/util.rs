@@ -999,6 +999,97 @@ pub fn split_report_sections(body: &str) -> Vec<(String, String)> {
    sections
 }
 
+/// A write action proposed by the embedded AI assistant, requiring explicit user confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposedAction {
+   pub action:     String,
+   pub channel_id: String,
+   pub message_id: String,
+   pub content:    String,
+   pub emoji:      String,
+   pub reply_to:   String,
+   pub summary:    String,
+}
+
+fn is_valid_snowflake(s: &str) -> bool {
+   (15..=22).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Extract optional `discord-draft` and `discord-action` fenced blocks from an assistant reply,
+/// returning `(display_markdown, optional_draft, proposed_actions)`.
+pub fn parse_assistant_directives(raw: &str) -> (String, Option<String>, Vec<ProposedAction>) {
+   let lines: Vec<&str> = raw.lines().collect();
+   let mut display_lines: Vec<&str> = Vec::with_capacity(lines.len());
+   let mut draft: Option<String> = None;
+   let mut actions: Vec<ProposedAction> = Vec::new();
+   let mut i = 0usize;
+
+   while i < lines.len() {
+      let trimmed = lines[i].trim();
+      if trimmed.eq_ignore_ascii_case("```discord-draft") {
+         i += 1;
+         let mut buf = Vec::new();
+         while i < lines.len() && !lines[i].trim().starts_with("```") {
+            buf.push(lines[i]);
+            i += 1;
+         }
+         if i < lines.len() {
+            i += 1;
+         }
+         let text = buf.join("\n").trim().to_owned();
+         if !text.is_empty() {
+            draft = Some(text);
+         }
+         continue;
+      }
+      if trimmed.eq_ignore_ascii_case("```discord-action") {
+         i += 1;
+         let mut buf = Vec::new();
+         while i < lines.len() && !lines[i].trim().starts_with("```") {
+            buf.push(lines[i]);
+            i += 1;
+         }
+         if i < lines.len() {
+            i += 1;
+         }
+         let json_str = buf.join("\n");
+         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            let act = v.get("action").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let cid = v.get("channel_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let mid = v.get("message_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let content = v.get("content").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let emoji = v.get("emoji").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let reply_to = v.get("reply_to").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let summary = v.get("summary").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let valid = match act {
+               "send_message" => is_valid_snowflake(cid) && !content.is_empty(),
+               "react" => is_valid_snowflake(cid) && is_valid_snowflake(mid) && !emoji.is_empty(),
+               "edit_message" => is_valid_snowflake(cid) && is_valid_snowflake(mid) && !content.is_empty(),
+               "delete_message" | "pin_message" => is_valid_snowflake(cid) && is_valid_snowflake(mid),
+               _ => false,
+            };
+            if valid {
+               actions.push(ProposedAction {
+                  action:     act.to_owned(),
+                  channel_id: cid.to_owned(),
+                  message_id: mid.to_owned(),
+                  content:    content.to_owned(),
+                  emoji:      emoji.to_owned(),
+                  reply_to:   if is_valid_snowflake(reply_to) { reply_to.to_owned() } else { String::new() },
+                  summary:    if summary.is_empty() { format!("{act} ({cid})") } else { summary.to_owned() },
+               });
+            }
+         }
+         continue;
+      }
+      display_lines.push(lines[i]);
+      i += 1;
+   }
+
+   let display = display_lines.join("\n").trim().to_owned();
+   (display, draft, actions)
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -1145,5 +1236,14 @@ mod tests {
       assert!(media_preview_spec("https://media.discordapp.net/stickers/123.png", Some((200, 200)), 440, 260).is_none());
       // Orphan separators cleaned up
       assert_eq!(strip_bare_urls("| vista previa |"), "vista previa");
+
+      // Assistant draft and action directive parsing
+      let reply = "Aquí tienes el borrador:\n```discord-draft\nHola equipo!\n```\n```discord-action\n{\"action\":\"send_message\",\"channel_id\":\"123456789012345678\",\"content\":\"Hola equipo!\",\"summary\":\"Enviar saludo\"}\n```";
+      let (disp, draft, acts) = parse_assistant_directives(reply);
+      assert_eq!(disp, "Aquí tienes el borrador:");
+      assert_eq!(draft.as_deref(), Some("Hola equipo!"));
+      assert_eq!(acts.len(), 1);
+      assert_eq!(acts[0].action, "send_message");
+      assert_eq!(acts[0].summary, "Enviar saludo");
    }
 }

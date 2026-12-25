@@ -8,6 +8,7 @@ use languages::{
    DEFAULT_LANG_CODE,
    Language,
    build_channel_digest_prompt,
+   build_chat_assistant_prompt,
    build_explain_prompt,
    build_summary_prompt,
    build_translate_prompt,
@@ -16,6 +17,7 @@ use languages::{
 };
 use util::{
    MediaItem,
+   ProposedAction,
    canonical_media_key,
    collect_mention_ids,
    encode_base64,
@@ -30,6 +32,7 @@ use util::{
    is_loopback_url,
    is_table_separator_line,
    media_preview_spec,
+   parse_assistant_directives,
    parse_markdown_table,
    resolve_discord_syntax,
    sanitize_report_text,
@@ -65,6 +68,7 @@ use sunbird::plugin::{
       Decorator,
       Dialog,
       DialogSize,
+      FloatingPanel,
       Frames,
       Glyph,
       GlyphArt,
@@ -78,20 +82,26 @@ use sunbird::plugin::{
       Node,
       Panel,
       PanelButton,
+      PanelHeight,
       PanelProgress,
+      PanelWidth,
       Piece,
       Progress,
       Rendered,
+      Scroll,
       Select,
       SelectEntry,
+      Shortcut,
       Space,
       Stack,
       Text,
       TextStyle,
+      Toggle,
       UserPanel,
       add_menu_action,
       add_message_action,
       add_message_button,
+      add_shortcut,
       add_user_panel,
       choose,
       copy,
@@ -101,6 +111,7 @@ use sunbird::plugin::{
       mount,
       notify,
       open_dialog,
+      open_floating_panel,
       open_image,
       open_url,
       toast,
@@ -245,6 +256,10 @@ fn t() -> &'static i18n::UiStrings {
 
 fn dt() -> &'static i18n::DigestStrings {
    i18n::digest_strings(active_language().code)
+}
+
+fn ct() -> &'static i18n::ChatStrings {
+   i18n::chat_strings(active_language().code)
 }
 
 fn define_settings_page() {
@@ -472,12 +487,22 @@ enum Hook {
    CenterClose,
    ReportTabSelect,
    UserMenu,
+   ChatToggleBtn,
+   ChatShortcut,
+   ChatPanel,
+   ChatScopeSelect,
+   ChatContextToggle,
+   ChatClear,
+   ChatInput,
+   ChatSend,
+   ChatMsgAction(u16),
    CenterAction(u16),
    ReportLink(u16),
 }
 
 const REPORT_LINK_BASE: u32 = 1000;
 const CENTER_ACTION_BASE: u32 = 2000;
+const CHAT_ACTION_BASE: u32 = 3000;
 
 impl From<Hook> for u32 {
    fn from(h: Hook) -> u32 {
@@ -523,6 +548,15 @@ impl From<Hook> for u32 {
          Hook::CenterClose => 42,
          Hook::ReportTabSelect => 43,
          Hook::UserMenu => 44,
+         Hook::ChatToggleBtn => 45,
+         Hook::ChatShortcut => 46,
+         Hook::ChatPanel => 47,
+         Hook::ChatScopeSelect => 48,
+         Hook::ChatContextToggle => 49,
+         Hook::ChatClear => 50,
+         Hook::ChatInput => 51,
+         Hook::ChatSend => 52,
+         Hook::ChatMsgAction(idx) => CHAT_ACTION_BASE + u32::from(idx),
          Hook::CenterAction(idx) => CENTER_ACTION_BASE + u32::from(idx),
          Hook::ReportLink(idx) => REPORT_LINK_BASE + u32::from(idx),
       }
@@ -537,6 +571,9 @@ impl TryFrom<u32> for Hook {
       }
       if v >= CENTER_ACTION_BASE && v < CENTER_ACTION_BASE + 256 {
          return Ok(Hook::CenterAction((v - CENTER_ACTION_BASE) as u16));
+      }
+      if v >= CHAT_ACTION_BASE && v < CHAT_ACTION_BASE + 256 {
+         return Ok(Hook::ChatMsgAction((v - CHAT_ACTION_BASE) as u16));
       }
       match v {
          2 => Ok(Hook::Sync),
@@ -580,6 +617,14 @@ impl TryFrom<u32> for Hook {
          42 => Ok(Hook::CenterClose),
          43 => Ok(Hook::ReportTabSelect),
          44 => Ok(Hook::UserMenu),
+         45 => Ok(Hook::ChatToggleBtn),
+         46 => Ok(Hook::ChatShortcut),
+         47 => Ok(Hook::ChatPanel),
+         48 => Ok(Hook::ChatScopeSelect),
+         49 => Ok(Hook::ChatContextToggle),
+         50 => Ok(Hook::ChatClear),
+         51 => Ok(Hook::ChatInput),
+         52 => Ok(Hook::ChatSend),
          _ => Err(()),
       }
    }
@@ -588,10 +633,82 @@ impl TryFrom<u32> for Hook {
 struct DiscordMcp;
 
 struct Held {
-   _subs: Vec<gateway::Subscription>,
-   _actions: Vec<Action>,
-   looks: Vec<appearance::Look>,
-   tweaks: Vec<(String, tweaks::Held)>,
+   _subs:     Vec<gateway::Subscription>,
+   _actions:  Vec<Action>,
+   _mounted:  Vec<Mounted>,
+   looks:     Vec<appearance::Look>,
+   tweaks:    Vec<(String, tweaks::Held)>,
+}
+
+#[derive(Clone, Debug)]
+enum ChatActionStatus {
+   Pending,
+   Executed(String),
+   Cancelled,
+}
+
+#[derive(Clone)]
+struct ChatTurn {
+   role:          String,
+   content:       String,
+   provider:      Option<String>,
+   ts:            u64,
+   draft:         Option<String>,
+   actions:       Vec<(ProposedAction, ChatActionStatus)>,
+}
+
+#[derive(Clone)]
+enum ChatMsgActionKind {
+   Copy(String),
+   Insert(String),
+   ConfirmAction(usize, usize),
+   CancelAction(usize, usize),
+}
+
+struct ChatRunningTask {
+   task_id:    String,
+   scope_key:  String,
+   started_at: u64,
+}
+
+struct ChatPanelUi {
+   _mounted:         Mounted,
+   location_node:    Node,
+   scope_node:       Option<Node>,
+   scope_is_tabs:    bool,
+   messages_col:     Node,
+   message_children: Vec<Node>,
+   status_node:      Node,
+   input_node:       Node,
+   send_btn:         Node,
+}
+
+struct ChatState {
+   panel:           Option<ChatPanelUi>,
+   scope:           String,
+   include_context: bool,
+   input_text:      String,
+   scope_key:       String,
+   location_label:  String,
+   turns:           Vec<ChatTurn>,
+   running:         Option<ChatRunningTask>,
+   msg_actions:     Vec<ChatMsgActionKind>,
+}
+
+impl Default for ChatState {
+   fn default() -> Self {
+      Self {
+         panel:           None,
+         scope:           "channel".to_owned(),
+         include_context: true,
+         input_text:      String::new(),
+         scope_key:       "global".to_owned(),
+         location_label:  "Global".to_owned(),
+         turns:           Vec::new(),
+         running:         None,
+         msg_actions:     Vec::new(),
+      }
+   }
 }
 
 struct TranslateModalState {
@@ -721,6 +838,7 @@ thread_local! {
    static REPORT_MODAL: RefCell<Option<ReportModalState>> = const { RefCell::new(None) };
    static STATUS_MODAL: RefCell<Option<StatusModalState>> = const { RefCell::new(None) };
    static CENTER_MODAL: RefCell<Option<CenterModalState>> = const { RefCell::new(None) };
+   static CHAT_STATE: RefCell<Option<ChatState>> = const { RefCell::new(None) };
 }
 
 fn migrate_legacy_connection_settings() {
@@ -3173,6 +3291,916 @@ async fn poll_digests_tick() {
    if let Some(cid) = auto_open_channel {
       open_channel_digest_report(&cid).await;
    }
+   poll_chat_tick(place_changed).await;
+}
+
+fn ensure_chat_state<R>(f: impl FnOnce(&mut ChatState) -> R) -> R {
+   CHAT_STATE.with_borrow_mut(|slot| {
+      let st = slot.get_or_insert_with(ChatState::default);
+      f(st)
+   })
+}
+
+async fn resolve_active_chat_scope(scope: &str) -> (String, String) {
+   if scope == "global" {
+      return ("global".to_owned(), ct().scope_global.to_owned());
+   }
+   let Some(cid) = current_place().channel.map(|c| c.to_string()) else {
+      return ("global".to_owned(), ct().scope_global.to_owned());
+   };
+   let (ch_name, _gid, g_name) = resolve_channel_context(&cid).await;
+   let ch = if ch_name.starts_with('#') || ch_name.starts_with("DM") {
+      ch_name
+   } else {
+      format!("#{ch_name}")
+   };
+   let label = match g_name.as_deref().filter(|s| !s.is_empty()) {
+      Some(g) => format!("{ch} · {g}"),
+      None => ch,
+   };
+   (format!("channel:{cid}"), label)
+}
+
+async fn load_chat_history(scope_key: &str) -> Vec<ChatTurn> {
+   let path = format!("/discord/ai-chats/{}", url_encode(scope_key));
+   let Ok(raw) = bridge_request(http::Method::Get, &path, None).await else {
+      return Vec::new();
+   };
+   let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+      return Vec::new();
+   };
+   val.get("messages")
+      .and_then(|v| v.as_array())
+      .map(|arr| {
+         arr.iter()
+            .filter_map(|item| {
+               let role = item.get("role")?.as_str()?.to_owned();
+               let raw_content = item.get("content")?.as_str()?.to_owned();
+               let provider = item.get("provider").and_then(|v| v.as_str()).map(str::to_owned);
+               let ts = item.get("ts").and_then(|v| v.as_u64()).unwrap_or(0);
+               let (display, draft, actions) = if role == "assistant" {
+                  let (d, dr, acts) = parse_assistant_directives(&raw_content);
+                  let mapped = acts.into_iter().map(|a| (a, ChatActionStatus::Pending)).collect();
+                  (if d.is_empty() { raw_content } else { d }, dr, mapped)
+               } else {
+                  (raw_content, None, Vec::new())
+               };
+               Some(ChatTurn {
+                  role,
+                  content: display,
+                  provider,
+                  ts,
+                  draft,
+                  actions,
+               })
+            })
+            .collect()
+      })
+      .unwrap_or_default()
+}
+
+async fn save_chat_history(scope_key: &str, turns: &[ChatTurn]) {
+   let serialized: Vec<serde_json::Value> = turns
+      .iter()
+      .map(|t| {
+         serde_json::json!({
+            "role": t.role,
+            "content": t.content,
+            "provider": t.provider,
+            "ts": t.ts,
+         })
+      })
+      .collect();
+   let payload = serde_json::json!({ "messages": serialized });
+   let path = format!("/discord/ai-chats/{}", url_encode(scope_key));
+   let _ = bridge_request(http::Method::Put, &path, Some(&payload.to_string())).await;
+}
+
+fn render_chat_panel_contents() {
+   let ui = t();
+   let cs = ct();
+   let now = host::now();
+
+   ensure_chat_state(|st| {
+      let Some(panel) = st.panel.as_mut() else {
+         return;
+      };
+      let _ = panel.location_node.update(&Component::Text(Text {
+         value: st.location_label.clone(),
+         style: TextStyle::Muted,
+         color: None,
+      }));
+
+      let scope_entries = vec![
+         SelectEntry {
+            value: "channel".to_owned(),
+            label: cs.scope_channel.to_owned(),
+         },
+         SelectEntry {
+            value: "global".to_owned(),
+            label: cs.scope_global.to_owned(),
+         },
+      ];
+      if let Some(snode) = panel.scope_node.as_ref() {
+         let sel = Select {
+            entries: scope_entries,
+            selected: Some(st.scope.clone()),
+         };
+         if panel.scope_is_tabs {
+            let _ = snode.update_tabs(&sel);
+         } else {
+            let _ = snode.update_segmented(&sel);
+         }
+      }
+
+      for child in panel.message_children.drain(..) {
+         panel.messages_col.remove(&child);
+      }
+      st.msg_actions.clear();
+
+      if st.turns.is_empty() {
+         if let Ok(hint) = Node::create(
+            Hook::ChatPanel.into(),
+            &Component::Text(Text {
+               value: cs.empty_hint.to_owned(),
+               style: TextStyle::Muted,
+               color: None,
+            }),
+         ) {
+            push_tracked(&panel.messages_col, &mut panel.message_children, hint);
+         }
+      } else {
+         let start_idx = st.turns.len().saturating_sub(24);
+         for (offset, turn) in st.turns[start_idx..].iter().enumerate() {
+            let turn_idx = start_idx + offset;
+            if offset > 0 {
+               if let Ok(div) = Node::create(Hook::ChatPanel.into(), &Component::Divider) {
+                  push_tracked(&panel.messages_col, &mut panel.message_children, div);
+               }
+            }
+            let header_label = if turn.role == "user" {
+               cs.you_label.to_owned()
+            } else {
+               turn.provider.clone().unwrap_or_else(|| "IA".to_owned())
+            };
+            if let Ok(hdr) = Node::create(
+               Hook::ChatPanel.into(),
+               &Component::Text(Text {
+                  value: header_label,
+                  style: TextStyle::Label,
+                  color: None,
+               }),
+            ) {
+               push_tracked(&panel.messages_col, &mut panel.message_children, hdr);
+            }
+
+            if turn.role == "user" {
+               if let Ok(body) = Node::create(
+                  Hook::ChatPanel.into(),
+                  &Component::Text(Text {
+                     value: turn.content.clone(),
+                     style: TextStyle::Body,
+                     color: None,
+                  }),
+               ) {
+                  push_tracked(&panel.messages_col, &mut panel.message_children, body);
+               }
+            } else {
+               let mut dummy_links = Vec::new();
+               let mut seen = Vec::new();
+               render_rich_markdown_into(
+                  &panel.messages_col,
+                  &mut panel.message_children,
+                  &turn.content,
+                  &[],
+                  &mut dummy_links,
+                  &mut seen,
+               );
+
+               if let Some(draft_text) = turn.draft.as_ref() {
+                  if let Ok(d_box) = Node::create(
+                     Hook::ChatPanel.into(),
+                     &Component::Text(Text {
+                        value: draft_text.clone(),
+                        style: TextStyle::Code,
+                        color: None,
+                     }),
+                  ) {
+                     push_tracked(&panel.messages_col, &mut panel.message_children, d_box);
+                  }
+               }
+
+               // Proposed Discord write actions with explicit Confirm / Cancel buttons
+               for (act_idx, (act, status)) in turn.actions.iter().enumerate() {
+                  if let Ok(lbl) = Node::create(
+                     Hook::ChatPanel.into(),
+                     &Component::Text(Text {
+                        value: format!("{}: {}", cs.action_title, act.summary),
+                        style: TextStyle::Label,
+                        color: None,
+                     }),
+                  ) {
+                     push_tracked(&panel.messages_col, &mut panel.message_children, lbl);
+                  }
+                  if !act.content.is_empty() {
+                     if let Ok(prev) = Node::create(
+                        Hook::ChatPanel.into(),
+                        &Component::Text(Text {
+                           value: truncate_utf8(&act.content, 240).to_owned(),
+                           style: TextStyle::Muted,
+                           color: None,
+                        }),
+                     ) {
+                        push_tracked(&panel.messages_col, &mut panel.message_children, prev);
+                     }
+                  }
+                  match status {
+                     ChatActionStatus::Pending => {
+                        if let Ok(arow) = Node::create(
+                           Hook::ChatPanel.into(),
+                           &Component::Row(Stack {
+                              gap: Space::Xs,
+                              align: Align::Center,
+                              wrap: true,
+                           }),
+                        ) {
+                           let mut added = 0;
+                           if st.msg_actions.len() < 254 {
+                              let c_id = st.msg_actions.len() as u16;
+                              st.msg_actions.push(ChatMsgActionKind::ConfirmAction(turn_idx, act_idx));
+                              let style = if act.action == "delete_message" {
+                                 ButtonStyle::Danger
+                              } else {
+                                 ButtonStyle::Primary
+                              };
+                              if let Ok(b) = Node::create(
+                                 Hook::ChatMsgAction(c_id).into(),
+                                 &Component::Button(Button {
+                                    label: cs.btn_confirm.to_owned(),
+                                    icon: None,
+                                    style,
+                                    active: false,
+                                    disabled: false,
+                                 }),
+                              ) {
+                                 arow.insert(&b, None);
+                                 added += 1;
+                              }
+                           }
+                           if st.msg_actions.len() < 254 {
+                              let x_id = st.msg_actions.len() as u16;
+                              st.msg_actions.push(ChatMsgActionKind::CancelAction(turn_idx, act_idx));
+                              if let Ok(b) = Node::create(
+                                 Hook::ChatMsgAction(x_id).into(),
+                                 &Component::Button(Button {
+                                    label: ui.btn_cancel.to_owned(),
+                                    icon: None,
+                                    style: ButtonStyle::Secondary,
+                                    active: false,
+                                    disabled: false,
+                                 }),
+                              ) {
+                                 arow.insert(&b, None);
+                                 added += 1;
+                              }
+                           }
+                           if added > 0 {
+                              push_tracked(&panel.messages_col, &mut panel.message_children, arow);
+                           }
+                        }
+                     },
+                     ChatActionStatus::Executed(msg) => {
+                        if let Ok(st_txt) = Node::create(
+                           Hook::ChatPanel.into(),
+                           &Component::Text(Text {
+                              value: format!("✓ {msg}"),
+                              style: TextStyle::Muted,
+                              color: None,
+                           }),
+                        ) {
+                           push_tracked(&panel.messages_col, &mut panel.message_children, st_txt);
+                        }
+                     },
+                     ChatActionStatus::Cancelled => {
+                        if let Ok(st_txt) = Node::create(
+                           Hook::ChatPanel.into(),
+                           &Component::Text(Text {
+                              value: cs.action_cancelled.to_owned(),
+                              style: TextStyle::Muted,
+                              color: None,
+                           }),
+                        ) {
+                           push_tracked(&panel.messages_col, &mut panel.message_children, st_txt);
+                        }
+                     },
+                  }
+               }
+
+               // Per-message Copy & Insert-into-composer buttons
+               if st.msg_actions.len() < 252 {
+                  if let Ok(qrow) = Node::create(
+                     Hook::ChatPanel.into(),
+                     &Component::Row(Stack {
+                        gap: Space::Xs,
+                        align: Align::Center,
+                        wrap: true,
+                     }),
+                  ) {
+                     let copy_payload = turn.draft.clone().unwrap_or_else(|| turn.content.clone());
+                     let copy_idx = st.msg_actions.len() as u16;
+                     st.msg_actions.push(ChatMsgActionKind::Copy(copy_payload.clone()));
+                     if let Ok(b) = Node::create(
+                        Hook::ChatMsgAction(copy_idx).into(),
+                        &Component::Button(Button {
+                           label: ui.btn_copy.to_owned(),
+                           icon: None,
+                           style: ButtonStyle::Pill,
+                           active: false,
+                           disabled: false,
+                        }),
+                     ) {
+                        qrow.insert(&b, None);
+                     }
+
+                     let ins_idx = st.msg_actions.len() as u16;
+                     st.msg_actions.push(ChatMsgActionKind::Insert(copy_payload));
+                     if let Ok(b) = Node::create(
+                        Hook::ChatMsgAction(ins_idx).into(),
+                        &Component::Button(Button {
+                           label: cs.btn_insert.to_owned(),
+                           icon: None,
+                           style: ButtonStyle::Pill,
+                           active: false,
+                           disabled: false,
+                        }),
+                     ) {
+                        qrow.insert(&b, None);
+                     }
+                     push_tracked(&panel.messages_col, &mut panel.message_children, qrow);
+                  }
+               }
+            }
+         }
+      }
+
+      if let Some(run) = st.running.as_ref() {
+         let elapsed = format_elapsed(now.saturating_sub(run.started_at));
+         let _ = panel.status_node.update(&Component::Text(Text {
+            value: format!("{} ({elapsed})", cs.thinking),
+            style: TextStyle::Muted,
+            color: None,
+         }));
+         let _ = panel.send_btn.update(&Component::Button(Button {
+            label: ui.btn_cancel.to_owned(),
+            icon: None,
+            style: ButtonStyle::Danger,
+            active: false,
+            disabled: false,
+         }));
+      } else {
+         let _ = panel.status_node.update(&Component::Text(Text {
+            value: String::new(),
+            style: TextStyle::Muted,
+            color: None,
+         }));
+         let _ = panel.send_btn.update(&Component::Button(Button {
+            label: cs.btn_send.to_owned(),
+            icon: None,
+            style: ButtonStyle::Primary,
+            active: false,
+            disabled: false,
+         }));
+      }
+   });
+}
+
+async fn toggle_or_open_chat_panel() {
+   let already_open = ensure_chat_state(|st| st.panel.is_some());
+   if already_open {
+      ensure_chat_state(|st| st.panel = None);
+      return;
+   }
+
+   let (scope, include_context) = ensure_chat_state(|st| (st.scope.clone(), st.include_context));
+   let (scope_key, location_label) = resolve_active_chat_scope(&scope).await;
+   let turns = load_chat_history(&scope_key).await;
+
+   let cs = ct();
+   let Ok(root) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+
+   // Top controls bar: scope selector + clear button
+   let mut scope_node = None;
+   let mut scope_is_tabs = false;
+   if let Ok(top_row) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: true,
+      }),
+   ) {
+      let sel = Select {
+         entries: vec![
+            SelectEntry {
+               value: "channel".to_owned(),
+               label: cs.scope_channel.to_owned(),
+            },
+            SelectEntry {
+               value: "global".to_owned(),
+               label: cs.scope_global.to_owned(),
+            },
+         ],
+         selected: Some(scope.clone()),
+      };
+      if let Ok(seg) = Node::create_segmented(Hook::ChatScopeSelect.into(), &sel) {
+         top_row.insert(&seg, None);
+         scope_node = Some(seg);
+      } else if let Ok(tabs) = Node::create_tabs(Hook::ChatScopeSelect.into(), &sel) {
+         top_row.insert(&tabs, None);
+         scope_node = Some(tabs);
+         scope_is_tabs = true;
+      }
+      if let Ok(clear_btn) = Node::create(
+         Hook::ChatClear.into(),
+         &Component::Button(Button {
+            label: cs.btn_clear.to_owned(),
+            icon: None,
+            style: ButtonStyle::Pill,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         top_row.insert(&clear_btn, None);
+      }
+      root.insert(&top_row, None);
+   }
+
+   let Ok(location_node) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Text(Text {
+         value: location_label.clone(),
+         style: TextStyle::Muted,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   root.insert(&location_node, None);
+
+   if let Ok(ctx_toggle) = Node::create(
+      Hook::ChatContextToggle.into(),
+      &Component::Toggle(Toggle {
+         label: cs.toggle_context.to_owned(),
+         on: include_context,
+      }),
+   ) {
+      root.insert(&ctx_toggle, None);
+   }
+
+   if let Ok(div) = Node::create(Hook::ChatPanel.into(), &Component::Divider) {
+      root.insert(&div, None);
+   }
+
+   let Ok(scroll) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Scroll(Scroll {
+         max_height: Some(340),
+         columns: 1,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(messages_col) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   scroll.insert(&messages_col, None);
+   root.insert(&scroll, None);
+
+   let Ok(status_node) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Text(Text {
+         value: String::new(),
+         style: TextStyle::Muted,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   root.insert(&status_node, None);
+
+   let Ok(input_node) = Node::create(
+      Hook::ChatInput.into(),
+      &Component::Input(Input {
+         initial: String::new(),
+         placeholder: cs.input_placeholder.to_owned(),
+         style: InputStyle::Plain,
+         multiline: false,
+      }),
+   ) else {
+      return;
+   };
+   root.insert(&input_node, None);
+
+   let Ok(send_btn) = Node::create(
+      Hook::ChatSend.into(),
+      &Component::Button(Button {
+         label: cs.btn_send.to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   ) else {
+      return;
+   };
+   root.insert(&send_btn, None);
+
+   let look = FloatingPanel {
+      at:            None,
+      minimized:     false,
+      drag_anywhere: false,
+      minimizable:   true,
+      closable:      true,
+      max_height:    PanelHeight::Fixed(580.0),
+      width:         PanelWidth::Fixed(460.0),
+      min_width:     Some(380.0),
+      max_width:     Some(640.0),
+   };
+
+   if let Ok(mounted) = open_floating_panel(cs.title, look, &root, None) {
+      ensure_chat_state(|st| {
+         st.scope_key = scope_key;
+         st.location_label = location_label;
+         st.turns = turns;
+         st.input_text.clear();
+         st.panel = Some(ChatPanelUi {
+            _mounted: mounted,
+            location_node,
+            scope_node,
+            scope_is_tabs,
+            messages_col,
+            message_children: Vec::new(),
+            status_node,
+            input_node,
+            send_btn,
+         });
+      });
+      render_chat_panel_contents();
+   }
+}
+
+async fn send_chat_message(explicit_text: Option<String>) {
+   let (user_text, is_running, include_context, scope_key, location_label, prior_turns) =
+      ensure_chat_state(|st| {
+         let text = explicit_text.unwrap_or_else(|| st.input_text.clone());
+         (
+            text.trim().to_owned(),
+            st.running.is_some(),
+            st.include_context,
+            st.scope_key.clone(),
+            st.location_label.clone(),
+            st.turns.clone(),
+         )
+      });
+
+   if is_running {
+      cancel_chat_task().await;
+      return;
+   }
+   if user_text.is_empty() {
+      return;
+   }
+
+   let now = host::now();
+   let updated_turns = ensure_chat_state(|st| {
+      st.input_text.clear();
+      if let Some(p) = st.panel.as_ref() {
+         p.input_node.set_input("");
+      }
+      st.turns.push(ChatTurn {
+         role:     "user".to_owned(),
+         content:  user_text.clone(),
+         provider: None,
+         ts:       now,
+         draft:    None,
+         actions:  Vec::new(),
+      });
+      if st.turns.len() > 40 {
+         let drop_n = st.turns.len() - 40;
+         st.turns.drain(..drop_n);
+      }
+      st.turns.clone()
+   });
+   render_chat_panel_contents();
+   save_chat_history(&scope_key, &updated_turns).await;
+
+   let opts = Options::load();
+   let lang = active_language();
+   let active_cid = current_place().channel.map(|c| c.to_string());
+
+   // Build context block: optional recent channel/DM messages + recent chat turns
+   let mut context_blob = String::new();
+   let mut has_channel_context = false;
+   if include_context {
+      if let Some(ref cid) = active_cid {
+         if !is_channel_blocked(cid, &opts.blocked_digest_channels) {
+            if let Ok(resp) = discord::get(format!("/channels/{cid}/messages?limit=35")).await {
+               if let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&resp.body) {
+                  let mut lines = Vec::new();
+                  for m in list.iter().rev() {
+                     let mid = m.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                     let ts = m.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").chars().take(16).collect::<String>();
+                     let author = m
+                        .get("author")
+                        .and_then(|a| {
+                           a.get("global_name")
+                              .and_then(|v| v.as_str())
+                              .filter(|s| !s.is_empty())
+                              .or_else(|| a.get("username").and_then(|v| v.as_str()))
+                        })
+                        .unwrap_or("user");
+                     let content = strip_gif_urls(m.get("content").and_then(|v| v.as_str()).unwrap_or(""));
+                     let trimmed = content.trim();
+                     if trimmed.is_empty() {
+                        continue;
+                     }
+                     lines.push(format!("[{ts} | id:{mid}] {author}: {}", truncate_utf8(trimmed, 800)));
+                  }
+                  if !lines.is_empty() {
+                     has_channel_context = true;
+                     context_blob.push_str("=== Recent Discord messages in active chat ===\n");
+                     for l in lines {
+                        if context_blob.len() + l.len() > 28_000 {
+                           break;
+                        }
+                        context_blob.push_str(&l);
+                        context_blob.push('\n');
+                     }
+                     context_blob.push('\n');
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   if !prior_turns.is_empty() {
+      context_blob.push_str("=== Previous conversation with user ===\n");
+      let start = prior_turns.len().saturating_sub(10);
+      for turn in &prior_turns[start..] {
+         let who = if turn.role == "user" { "User" } else { "Assistant" };
+         let snippet = truncate_utf8(&turn.content, 1_500);
+         context_blob.push_str(&format!("{who}: {snippet}\n\n"));
+      }
+   }
+   context_blob.push_str("=== Latest user message ===\n");
+   context_blob.push_str(&user_text);
+
+   let prompt = build_chat_assistant_prompt(
+      lang,
+      &location_label,
+      active_cid.as_deref(),
+      has_channel_context,
+   );
+   let payload = serde_json::json!({
+      "kind": "ai_chat",
+      "show_note": false,
+      "message_id": "",
+      "channel_id": active_cid.unwrap_or_default(),
+      "prompt": prompt,
+      "original_content": context_blob,
+      "provider": opts.ai_provider.trim(),
+      "default_model": opts.ai_model.trim(),
+      "custom_bin": opts.ai_custom_bin.trim(),
+      "custom_args": opts.ai_custom_args,
+      "exec_mode": opts.ai_exec_mode.trim(),
+   });
+
+   match bridge_request(http::Method::Post, "/discord/ai-tasks", Some(&payload.to_string())).await {
+      Ok(raw) => {
+         let tid = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.get("task")?.get("id")?.as_str().map(str::to_owned));
+         if let Some(task_id) = tid {
+            ensure_chat_state(|st| {
+               st.running = Some(ChatRunningTask {
+                  task_id,
+                  scope_key: scope_key.clone(),
+                  started_at: host::now(),
+               });
+            });
+            render_chat_panel_contents();
+         }
+      },
+      Err(err) => {
+         toast(truncate_utf8(&err, 140));
+         render_chat_panel_contents();
+      },
+   }
+}
+
+async fn cancel_chat_task() {
+   let tid = ensure_chat_state(|st| st.running.take().map(|r| r.task_id));
+   render_chat_panel_contents();
+   if let Some(task_id) = tid {
+      let _ = bridge_request(
+         http::Method::Post,
+         &format!("/discord/ai-tasks/{}/cancel", url_encode(&task_id)),
+         None,
+      )
+      .await;
+   }
+}
+
+async fn execute_confirmed_chat_action(turn_idx: usize, act_idx: usize) {
+   let action_opt = ensure_chat_state(|st| {
+      st.turns
+         .get(turn_idx)
+         .and_then(|t| t.actions.get(act_idx))
+         .map(|(a, _)| a.clone())
+   });
+   let Some(act) = action_opt else {
+      return;
+   };
+
+   let res = match act.action.as_str() {
+      "send_message" => {
+         let mut body = serde_json::json!({ "content": act.content });
+         if !act.reply_to.is_empty() {
+            body["message_reference"] = serde_json::json!({ "message_id": act.reply_to });
+         }
+         discord_write::send(discord_write::Write {
+            method: discord_write::WriteMethod::Post,
+            path:   format!("/channels/{}/messages", act.channel_id),
+            body:   Some(body.to_string()),
+         })
+         .await
+         .map(|_| ct().action_done.to_owned())
+         .map_err(|e| format!("{e:?}"))
+      },
+      "react" => discord_write::send(discord_write::Write {
+         method: discord_write::WriteMethod::Put,
+         path:   format!(
+            "/channels/{}/messages/{}/reactions/{}/@me",
+            act.channel_id,
+            act.message_id,
+            url_encode(&act.emoji)
+         ),
+         body:   None,
+      })
+      .await
+      .map(|_| ct().action_done.to_owned())
+      .map_err(|e| format!("{e:?}")),
+      "edit_message" => discord_write::send(discord_write::Write {
+         method: discord_write::WriteMethod::Patch,
+         path:   format!("/channels/{}/messages/{}", act.channel_id, act.message_id),
+         body:   Some(serde_json::json!({ "content": act.content }).to_string()),
+      })
+      .await
+      .map(|_| ct().action_done.to_owned())
+      .map_err(|e| format!("{e:?}")),
+      "delete_message" => discord_write::send(discord_write::Write {
+         method: discord_write::WriteMethod::Delete,
+         path:   format!("/channels/{}/messages/{}", act.channel_id, act.message_id),
+         body:   None,
+      })
+      .await
+      .map(|_| ct().action_done.to_owned())
+      .map_err(|e| format!("{e:?}")),
+      "pin_message" => discord_write::send(discord_write::Write {
+         method: discord_write::WriteMethod::Put,
+         path:   format!("/channels/{}/pins/{}", act.channel_id, act.message_id),
+         body:   None,
+      })
+      .await
+      .map(|_| ct().action_done.to_owned())
+      .map_err(|e| format!("{e:?}")),
+      other => Err(format!("Unsupported action: {other}")),
+   };
+
+   let status_msg = match res {
+      Ok(ok) => ok,
+      Err(e) => format!("Error: {}", truncate_utf8(&e, 100)),
+   };
+   ensure_chat_state(|st| {
+      if let Some(t) = st.turns.get_mut(turn_idx) {
+         if let Some((_, status)) = t.actions.get_mut(act_idx) {
+            *status = ChatActionStatus::Executed(status_msg.clone());
+         }
+      }
+   });
+   toast(&status_msg);
+   render_chat_panel_contents();
+}
+
+async fn poll_chat_tick(place_changed: bool) {
+   // Sync floating panel with newly active channel when in "channel" scope
+   let should_switch = place_changed
+      && ensure_chat_state(|st| st.panel.is_some() && st.scope == "channel" && st.running.is_none());
+   if should_switch {
+      let (new_key, new_label) = resolve_active_chat_scope("channel").await;
+      let changed = ensure_chat_state(|st| st.scope_key != new_key || st.location_label != new_label);
+      if changed {
+         let loaded = load_chat_history(&new_key).await;
+         ensure_chat_state(|st| {
+            st.scope_key = new_key;
+            st.location_label = new_label;
+            st.turns = loaded;
+         });
+         render_chat_panel_contents();
+      }
+   }
+
+   let running = ensure_chat_state(|st| {
+      st.running
+         .as_ref()
+         .map(|r| (r.task_id.clone(), r.scope_key.clone(), r.started_at))
+   });
+   let Some((tid, scope_key, started_at)) = running else {
+      return;
+   };
+
+   if host::now().saturating_sub(started_at) > DIGEST_HARD_TIMEOUT_MS {
+      cancel_chat_task().await;
+      toast(dt().status_timeout);
+      return;
+   }
+
+   let poll_path = format!("/discord/ai-tasks/{}", url_encode(&tid));
+   match bridge_request(http::Method::Get, &poll_path, None).await {
+      Ok(raw) => {
+         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+         };
+         let task = val.get("task").unwrap_or(&val);
+         match task.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+            "done" => {
+               let prov = task.get("provider").and_then(|v| v.as_str()).unwrap_or("AI").to_owned();
+               let raw_reply = task.get("result").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+               let (display, draft, actions) = parse_assistant_directives(&raw_reply);
+               let mapped_actions = actions
+                  .into_iter()
+                  .map(|a| (a, ChatActionStatus::Pending))
+                  .collect();
+               let (panel_open, turns_to_save) = ensure_chat_state(|st| {
+                  st.running = None;
+                  if st.scope_key == scope_key {
+                     st.turns.push(ChatTurn {
+                        role:     "assistant".to_owned(),
+                        content:  if display.is_empty() { raw_reply.clone() } else { display },
+                        provider: Some(prov.clone()),
+                        ts:       host::now(),
+                        draft,
+                        actions:  mapped_actions,
+                     });
+                  }
+                  (st.panel.is_some(), st.turns.clone())
+               });
+               save_chat_history(&scope_key, &turns_to_save).await;
+               render_chat_panel_contents();
+               if !panel_open {
+                  notify(ct().title, Some(truncate_utf8(&raw_reply, 120)), false);
+               }
+            },
+            "error" => {
+               let err = task
+                  .get("error")
+                  .and_then(|v| v.as_str())
+                  .unwrap_or("AI error")
+                  .to_owned();
+               ensure_chat_state(|st| st.running = None);
+               render_chat_panel_contents();
+               toast(truncate_utf8(&err, 140));
+            },
+            "cancelled" => {
+               ensure_chat_state(|st| st.running = None);
+               render_chat_panel_contents();
+            },
+            _ => {
+               render_chat_panel_contents();
+            },
+         }
+      },
+      Err(_) => {
+         render_chat_panel_contents();
+      },
+   }
 }
 
 fn open_language_picker_dialog() {
@@ -3694,10 +4722,38 @@ impl Plugin for DiscordMcp {
          }
       }
 
+      let mut mounted_handles = Vec::new();
+      if let Ok(chat_btn) = Node::create(
+         Hook::ChatToggleBtn.into(),
+         &Component::Button(Button {
+            label: ct().shortcut_tooltip.to_owned(),
+            icon: Some(Icon::Mana("Sparkles".to_owned())),
+            style: ButtonStyle::Icon,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         if let Ok(m) = mount(Slot::ComposerActions.name(), &chat_btn) {
+            mounted_handles.push(m);
+         }
+      }
+      if let Ok(sc) = add_shortcut(
+         Hook::ChatShortcut.into(),
+         &Shortcut {
+            key:   "a".to_owned(),
+            ctrl:  true,
+            shift: true,
+            alt:   false,
+         },
+      ) {
+         mounted_handles.push(sc);
+      }
+
       HELD.with(|h| {
          *h.borrow_mut() = Some(Held {
             _subs: subs,
             _actions: actions,
+            _mounted: mounted_handles,
             looks: Vec::new(),
             tweaks: Vec::new(),
          });
@@ -4039,6 +5095,82 @@ impl Plugin for DiscordMcp {
                   CenterActionKind::Dismiss(cid) => {
                      dismiss_channel_digest(&cid);
                      open_digest_center_dialog();
+                  },
+               }
+            }
+         },
+         (Hook::ChatToggleBtn, UiEvent::Press) | (Hook::ChatShortcut, UiEvent::Press) => {
+            toggle_or_open_chat_panel().await;
+         },
+         (Hook::ChatPanel, UiEvent::Dismissed) => {
+            ensure_chat_state(|st| st.panel = None);
+         },
+         (Hook::ChatScopeSelect, UiEvent::Input(val)) => {
+            let new_scope = if val == "global" { "global" } else { "channel" };
+            let (new_key, new_label) = resolve_active_chat_scope(new_scope).await;
+            let loaded = load_chat_history(&new_key).await;
+            ensure_chat_state(|st| {
+               st.scope = new_scope.to_owned();
+               st.scope_key = new_key;
+               st.location_label = new_label;
+               st.turns = loaded;
+            });
+            render_chat_panel_contents();
+         },
+         (Hook::ChatContextToggle, UiEvent::Toggled(on)) => {
+            ensure_chat_state(|st| st.include_context = on);
+         },
+         (Hook::ChatClear, UiEvent::Press) => {
+            let scope_key = ensure_chat_state(|st| {
+               st.turns.clear();
+               st.scope_key.clone()
+            });
+            let _ = bridge_request(
+               http::Method::Delete,
+               &format!("/discord/ai-chats/{}", url_encode(&scope_key)),
+               None,
+            )
+            .await;
+            render_chat_panel_contents();
+            toast(ct().cleared_toast);
+         },
+         (Hook::ChatInput, UiEvent::Input(val)) => {
+            ensure_chat_state(|st| st.input_text = val);
+         },
+         (Hook::ChatInput, UiEvent::Submit(val)) => {
+            send_chat_message(Some(val)).await;
+         },
+         (Hook::ChatSend, UiEvent::Press) => {
+            send_chat_message(None).await;
+         },
+         (Hook::ChatMsgAction(idx), UiEvent::Press) => {
+            let act = ensure_chat_state(|st| st.msg_actions.get(usize::from(idx)).cloned());
+            if let Some(action) = act {
+               match action {
+                  ChatMsgActionKind::Copy(text) => {
+                     copy(&text);
+                     toast(t().btn_copy);
+                  },
+                  ChatMsgActionKind::Insert(text) => {
+                     if insert_composer(&text).is_ok() {
+                        toast(ct().inserted_toast);
+                     } else {
+                        copy(&text);
+                        toast(t().btn_copy);
+                     }
+                  },
+                  ChatMsgActionKind::ConfirmAction(t_idx, a_idx) => {
+                     execute_confirmed_chat_action(t_idx, a_idx).await;
+                  },
+                  ChatMsgActionKind::CancelAction(t_idx, a_idx) => {
+                     ensure_chat_state(|st| {
+                        if let Some(turn) = st.turns.get_mut(t_idx) {
+                           if let Some((_, status)) = turn.actions.get_mut(a_idx) {
+                              *status = ChatActionStatus::Cancelled;
+                           }
+                        }
+                     });
+                     render_chat_panel_contents();
                   },
                }
             }

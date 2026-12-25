@@ -87,6 +87,16 @@ struct AiTaskRecord {
     updated_at: u64,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct AiChatTurn {
+    role: String,
+    content: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    ts: u64,
+}
+
 #[derive(Default)]
 struct BridgeInner {
     outbox: VecDeque<Value>,
@@ -96,6 +106,7 @@ struct BridgeInner {
     voice_states: HashMap<String, Value>,
     ai_tasks: VecDeque<AiTaskRecord>,
     ai_abort_handles: HashMap<String, tokio::task::AbortHandle>,
+    ai_chats: HashMap<String, Vec<AiChatTurn>>,
     plugin_last_poll: Option<Instant>,
     virtual_mic_id: Option<String>,
 }
@@ -109,9 +120,36 @@ pub struct AppState {
     events_tx: broadcast::Sender<String>,
     ai_slots: Arc<Semaphore>,
     digests_path: Option<PathBuf>,
+    chats_path: Option<PathBuf>,
 }
 
 const MAX_PERSISTED_DIGESTS: usize = 30;
+const MAX_CHAT_SCOPES: usize = 40;
+const MAX_CHAT_TURNS_PER_SCOPE: usize = 40;
+
+fn load_persisted_chats(path: &std::path::Path) -> HashMap<String, Vec<AiChatTurn>> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn persist_ai_chats(path: Option<&std::path::Path>, chats: &HashMap<String, Vec<AiChatTurn>>) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(json) = serde_json::to_string(chats) {
+        write_secret_file(path, &json);
+    }
+}
+
+fn is_valid_chat_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= 64
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_'))
+}
 
 fn load_persisted_digests(path: &std::path::Path) -> Vec<AiTaskRecord> {
     let Ok(raw) = std::fs::read_to_string(path) else {
@@ -167,16 +205,23 @@ fn persist_channel_digests(path: Option<&std::path::Path>, tasks: &VecDeque<AiTa
 impl AppState {
     #[cfg(test)]
     fn new(token: String) -> Arc<Self> {
-        Self::new_with_persistence(token, None)
+        Self::new_with_persistence(token, None, None)
     }
 
-    fn new_with_persistence(token: String, digests_path: Option<PathBuf>) -> Arc<Self> {
+    fn new_with_persistence(
+        token: String,
+        digests_path: Option<PathBuf>,
+        chats_path: Option<PathBuf>,
+    ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(256);
         let mut inner = BridgeInner::default();
         if let Some(ref path) = digests_path {
             for rec in load_persisted_digests(path) {
                 inner.ai_tasks.push_back(rec);
             }
+        }
+        if let Some(ref path) = chats_path {
+            inner.ai_chats = load_persisted_chats(path);
         }
         Arc::new(Self {
             token,
@@ -187,6 +232,7 @@ impl AppState {
             events_tx,
             ai_slots: Arc::new(Semaphore::new(MAX_AI_CONCURRENCY)),
             digests_path,
+            chats_path,
         })
     }
 
@@ -1747,6 +1793,80 @@ async fn virtual_mic_stop(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "ok": true }))
 }
 
+async fn get_ai_chat(
+    State(state): State<Arc<AppState>>,
+    AxumPath(scope): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !is_valid_chat_scope(&scope) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid chat scope" })),
+        ));
+    }
+    let inner = state.inner.lock().await;
+    let messages = inner.ai_chats.get(&scope).cloned().unwrap_or_default();
+    Ok(Json(
+        json!({ "ok": true, "scope": scope, "messages": messages }),
+    ))
+}
+
+async fn put_ai_chat(
+    State(state): State<Arc<AppState>>,
+    AxumPath(scope): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !is_valid_chat_scope(&scope) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid chat scope" })),
+        ));
+    }
+    let mut turns: Vec<AiChatTurn> = body
+        .get("messages")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if turns.len() > MAX_CHAT_TURNS_PER_SCOPE {
+        let drop_n = turns.len() - MAX_CHAT_TURNS_PER_SCOPE;
+        turns.drain(..drop_n);
+    }
+    let mut inner = state.inner.lock().await;
+    if turns.is_empty() {
+        inner.ai_chats.remove(&scope);
+    } else {
+        if !inner.ai_chats.contains_key(&scope) && inner.ai_chats.len() >= MAX_CHAT_SCOPES {
+            if let Some(oldest_key) = inner
+                .ai_chats
+                .iter()
+                .min_by_key(|(_, v)| v.last().map(|t| t.ts).unwrap_or(0))
+                .map(|(k, _)| k.clone())
+            {
+                inner.ai_chats.remove(&oldest_key);
+            }
+        }
+        inner.ai_chats.insert(scope.clone(), turns.clone());
+    }
+    persist_ai_chats(state.chats_path.as_deref(), &inner.ai_chats);
+    Ok(Json(
+        json!({ "ok": true, "scope": scope, "count": turns.len() }),
+    ))
+}
+
+async fn delete_ai_chat(
+    State(state): State<Arc<AppState>>,
+    AxumPath(scope): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !is_valid_chat_scope(&scope) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid chat scope" })),
+        ));
+    }
+    let mut inner = state.inner.lock().await;
+    inner.ai_chats.remove(&scope);
+    persist_ai_chats(state.chats_path.as_deref(), &inner.ai_chats);
+    Ok(Json(json!({ "ok": true, "scope": scope })))
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health_handler))
@@ -1769,6 +1889,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/discord/ai-tasks/{id}/cancel", post(cancel_ai_task))
         .route("/discord/ai-tasks/{id}/result", post(post_ai_task_result))
+        .route(
+            "/discord/ai-chats/{scope}",
+            get(get_ai_chat).put(put_ai_chat).delete(delete_ai_chat),
+        )
         .route("/discord/message-note", post(post_message_note))
         .route("/discord/message-note/{mid}", delete(delete_message_note))
         .route("/discord/{*rest}", any(discord_fallback))
@@ -1794,7 +1918,8 @@ pub async fn run_bridge() -> Result<(), Box<dyn std::error::Error>> {
     let token = ensure_token();
     let port = bridge_port();
     let digests_path = config_dir().join("channel_digests.json");
-    let state = AppState::new_with_persistence(token, Some(digests_path));
+    let chats_path = config_dir().join("ai_chats.json");
+    let state = AppState::new_with_persistence(token, Some(digests_path), Some(chats_path));
     let app = build_router(state);
     let addr: SocketAddr = format!("{HOST}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -1944,7 +2069,7 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
         let persist =
             std::env::temp_dir().join(format!("discord-mcp-digests-{}.json", Uuid::new_v4()));
-        let state = AppState::new_with_persistence(token.clone(), Some(persist.clone()));
+        let state = AppState::new_with_persistence(token.clone(), Some(persist.clone()), None);
         let app = build_router(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

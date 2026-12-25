@@ -1080,6 +1080,100 @@ pub fn digest_strings(lang_code: &str) -> &'static DigestStrings {
    }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ChatStrings {
+   pub title: &'static str,
+   pub scope_channel: &'static str,
+   pub scope_global: &'static str,
+   pub toggle_context: &'static str,
+   pub btn_clear: &'static str,
+   pub btn_send: &'static str,
+   pub btn_insert: &'static str,
+   pub btn_confirm: &'static str,
+   pub input_placeholder: &'static str,
+   pub empty_hint: &'static str,
+   pub you_label: &'static str,
+   pub thinking: &'static str,
+   pub action_title: &'static str,
+   pub action_done: &'static str,
+   pub action_cancelled: &'static str,
+   pub inserted_toast: &'static str,
+   pub cleared_toast: &'static str,
+   pub shortcut_tooltip: &'static str,
+}
+
+const CHAT_EN: ChatStrings = ChatStrings {
+   title: "AI Assistant",
+   scope_channel: "This chat",
+   scope_global: "Global",
+   toggle_context: "Include chat context",
+   btn_clear: "Clear",
+   btn_send: "Send",
+   btn_insert: "Insert",
+   btn_confirm: "Confirm",
+   input_placeholder: "Ask AI anything (Enter to send)...",
+   empty_hint: "Ask about this conversation, draft a reply, explain something, or request a Discord action (confirmed before running).",
+   you_label: "You",
+   thinking: "Thinking...",
+   action_title: "Proposed Discord action",
+   action_done: "Action completed",
+   action_cancelled: "Action cancelled",
+   inserted_toast: "Inserted into message box",
+   cleared_toast: "Chat cleared",
+   shortcut_tooltip: "AI Assistant (Ctrl+Shift+A)",
+};
+
+const CHAT_ES: ChatStrings = ChatStrings {
+   title: "Asistente IA",
+   scope_channel: "Este chat",
+   scope_global: "Global",
+   toggle_context: "Usar contexto del chat",
+   btn_clear: "Limpiar",
+   btn_send: "Enviar",
+   btn_insert: "Insertar",
+   btn_confirm: "Confirmar",
+   input_placeholder: "Pregúntale a la IA (Enter para enviar)...",
+   empty_hint: "Pregunta sobre esta conversación, redacta una respuesta, pide explicaciones o solicita acciones en Discord (siempre con confirmación).",
+   you_label: "Tú",
+   thinking: "Pensando...",
+   action_title: "Acción propuesta en Discord",
+   action_done: "Acción ejecutada",
+   action_cancelled: "Acción cancelada",
+   inserted_toast: "Insertado en el cuadro de mensaje",
+   cleared_toast: "Conversación limpiada",
+   shortcut_tooltip: "Asistente IA (Ctrl+Shift+A)",
+};
+
+const CHAT_PT: ChatStrings = ChatStrings {
+   title: "Assistente IA",
+   scope_channel: "Este chat",
+   scope_global: "Global",
+   toggle_context: "Usar contexto do chat",
+   btn_clear: "Limpar",
+   btn_send: "Enviar",
+   btn_insert: "Inserir",
+   btn_confirm: "Confirmar",
+   input_placeholder: "Pergunte à IA (Enter para enviar)...",
+   empty_hint: "Pergunte sobre esta conversa, redija uma resposta ou solicite ações no Discord (com confirmação).",
+   you_label: "Você",
+   thinking: "Pensando...",
+   action_title: "Ação proposta no Discord",
+   action_done: "Ação concluída",
+   action_cancelled: "Ação cancelada",
+   inserted_toast: "Inserido na caixa de mensagem",
+   cleared_toast: "Conversa limpa",
+   shortcut_tooltip: "Assistente IA (Ctrl+Shift+A)",
+};
+
+pub fn chat_strings(lang_code: &str) -> &'static ChatStrings {
+   let base = lang_code.split('-').next().unwrap_or("en");
+   match base {
+      "es" => &CHAT_ES,
+      "pt" => &CHAT_PT,
+      _ => &CHAT_EN,
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
