@@ -1,0 +1,28 @@
+[package]
+name = "discord-mcp-host"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Pure Rust host binary for discord-mcp: localhost bridge, 51-tool stdio MCP server, CLI, and universal AI runner"
+
+[[bin]]
+name = "discord-mcp"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+subtle = "2"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
