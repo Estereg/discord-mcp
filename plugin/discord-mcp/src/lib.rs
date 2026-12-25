@@ -597,6 +597,7 @@ struct ReportModalState {
    _mounted:         Mounted,
    body:             String,
    sections:         Vec<(String, String)>,
+   media_dims:       Vec<(String, u32, u32)>,
    selected_tab:     String,
    tabs_node:        Option<Node>,
    tab_entries:      Vec<SelectEntry>,
@@ -796,12 +797,17 @@ fn push_contextual_media(
    children: &mut Vec<Node>,
    links: &mut Vec<String>,
    seen_media: &mut Vec<String>,
+   media_dims: &[(String, u32, u32)],
    label: String,
    url: String,
    always_button: bool,
 ) {
    let key = normalize_url_key(&url);
-   let preview = media_preview_url(&url);
+   let orig_dims = media_dims
+      .iter()
+      .find(|(k, _, _)| k == &key)
+      .map(|&(_, w, h)| (w, h));
+   let preview = media_preview_url(&url, orig_dims);
    if preview.is_none() && !always_button {
       return;
    }
@@ -848,15 +854,17 @@ fn push_contextual_media(
 
 #[derive(Default)]
 struct ResolvedEntities {
-   users:    Vec<(String, String)>,
-   channels: Vec<(String, String)>,
-   roles:    Vec<(String, String)>,
+   users:      Vec<(String, String)>,
+   channels:   Vec<(String, String)>,
+   roles:      Vec<(String, String)>,
+   media_dims: Vec<(String, u32, u32)>,
 }
 
 fn render_rich_markdown_into(
    root: &Node,
    children: &mut Vec<Node>,
    markdown: &str,
+   media_dims: &[(String, u32, u32)],
    links: &mut Vec<String>,
    seen_media: &mut Vec<String>,
 ) {
@@ -940,7 +948,16 @@ fn render_rich_markdown_into(
          let url = trimmed
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '>'))
             .to_owned();
-         push_contextual_media(root, children, links, seen_media, friendly_link_label(&url), url, true);
+         push_contextual_media(
+            root,
+            children,
+            links,
+            seen_media,
+            media_dims,
+            friendly_link_label(&url),
+            url,
+            true,
+         );
          has_content = true;
          i += 1;
          continue;
@@ -957,7 +974,7 @@ fn render_rich_markdown_into(
       // immediately below this exact paragraph/bullet.
       let line_media: Vec<(String, String)> = extract_links(trimmed)
          .into_iter()
-         .filter(|(_, u)| media_preview_url(u).is_some())
+         .filter(|(_, u)| media_preview_url(u, None).is_some())
          .collect();
 
       if !markup_buf.is_empty() {
@@ -968,7 +985,7 @@ fn render_rich_markdown_into(
       if !line_media.is_empty() {
          flush_markup(&mut markup_buf, &mut has_content, children);
          for (lbl, u) in line_media {
-            push_contextual_media(root, children, links, seen_media, lbl, u, false);
+            push_contextual_media(root, children, links, seen_media, media_dims, lbl, u, false);
          }
       }
 
@@ -981,6 +998,7 @@ fn render_rich_markdown_into(
 fn populate_report_content(
    content_col: &Node,
    sections: &[(String, String)],
+   media_dims: &[(String, u32, u32)],
    selected_tab: &str,
    links: &mut Vec<String>,
    children: &mut Vec<Node>,
@@ -1001,14 +1019,14 @@ fn populate_report_content(
          if !sec_title.is_empty() {
             push_report_text(content_col, children, sec_title.clone(), TextStyle::Heading);
          }
-         render_rich_markdown_into(content_col, children, sec_body, links, &mut seen_media);
+         render_rich_markdown_into(content_col, children, sec_body, media_dims, links, &mut seen_media);
       }
    } else if let Ok(sec_idx) = selected_tab.parse::<usize>() {
       if let Some((sec_title, sec_body)) = sections.get(sec_idx) {
          if !sec_title.is_empty() {
             push_report_text(content_col, children, sec_title.clone(), TextStyle::Heading);
          }
-         render_rich_markdown_into(content_col, children, sec_body, links, &mut seen_media);
+         render_rich_markdown_into(content_col, children, sec_body, media_dims, links, &mut seen_media);
       }
    }
 }
@@ -1151,7 +1169,14 @@ fn open_report_dialog(
    };
    let mut links = Vec::new();
    let mut content_children = Vec::new();
-   populate_report_content(&content_col, &sections, "all", &mut links, &mut content_children);
+   populate_report_content(
+      &content_col,
+      &sections,
+      &entities.media_dims,
+      "all",
+      &mut links,
+      &mut content_children,
+   );
    root.insert(&content_col, None);
 
    let Ok(footer) = Node::create(
@@ -1216,6 +1241,7 @@ fn open_report_dialog(
             _mounted: mounted,
             body,
             sections,
+            media_dims: entities.media_dims.clone(),
             selected_tab: "all".to_owned(),
             tabs_node,
             tab_entries,
@@ -1370,19 +1396,26 @@ async fn fetch_channel_messages(
                }
             }
             for media_key in ["image", "thumbnail"] {
-               if let Some(u) = e
-                  .get(media_key)
-                  .and_then(|obj| {
-                     obj.get("proxy_url")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
-                  })
-               {
-                  let lower = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
-                  if !lower.ends_with(".gif") {
-                     text.push(' ');
-                     text.push_str(u);
+               if let Some(obj) = e.get(media_key) {
+                  if let Some(u) = obj
+                     .get("proxy_url")
+                     .and_then(|v| v.as_str())
+                     .filter(|s| !s.is_empty())
+                     .or_else(|| obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+                  {
+                     let lower = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+                     if !lower.ends_with(".gif") {
+                        if let (Some(w), Some(h)) = (
+                           obj.get("width").and_then(|v| v.as_u64()),
+                           obj.get("height").and_then(|v| v.as_u64()),
+                        ) {
+                           if w > 0 && h > 0 {
+                              entities.media_dims.push((normalize_url_key(u), w as u32, h as u32));
+                           }
+                        }
+                        text.push(' ');
+                        text.push_str(u);
+                     }
                   }
                }
             }
@@ -1411,6 +1444,14 @@ async fn fetch_channel_messages(
                text.push_str(&format!(" [Attachment: {fname}]"));
             }
             if !furl.is_empty() {
+               if let (Some(w), Some(h)) = (
+                  att.get("width").and_then(|v| v.as_u64()),
+                  att.get("height").and_then(|v| v.as_u64()),
+               ) {
+                  if w > 0 && h > 0 {
+                     entities.media_dims.push((normalize_url_key(furl), w as u32, h as u32));
+                  }
+               }
                text.push(' ');
                text.push_str(furl);
             }
@@ -1907,6 +1948,7 @@ fn open_channel_digest_report(channel_id: &str) {
          users: item.entities.users.clone(),
          channels: item.entities.channels.clone(),
          roles: item.entities.roles.clone(),
+         media_dims: item.entities.media_dims.clone(),
       };
       Some((title, sub, body, entities))
    });
@@ -3559,6 +3601,7 @@ impl Plugin for DiscordMcp {
                   populate_report_content(
                      &st.content_col,
                      &st.sections,
+                     &st.media_dims,
                      &st.selected_tab,
                      &mut st.links,
                      &mut st.content_children,

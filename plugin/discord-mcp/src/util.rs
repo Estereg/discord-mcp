@@ -389,6 +389,18 @@ pub fn friendly_link_label(url: &str) -> String {
    let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
    let is_media = is_video || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif");
 
+   if without_query.contains("images-ext-1.discordapp.net/external/")
+      || without_query.contains("images-ext-2.discordapp.net/external/")
+   {
+      if let Some(fname) = without_query.rsplit('/').next().filter(|s| !s.is_empty() && s.contains('.')) {
+         let clean = fname.replace("%20", " ");
+         if clean.len() <= 40 {
+            return clean;
+         }
+      }
+      return "Imagen externa".to_owned();
+   }
+
    if is_media || without_query.contains("cdn.discordapp.com/") || without_query.contains("media.discordapp.net/") {
       if let Some(fname) = without_query.rsplit('/').next().filter(|s| !s.is_empty()) {
          let clean = fname.replace("%20", " ");
@@ -411,25 +423,47 @@ pub fn friendly_link_label(url: &str) -> String {
    }
 }
 
+/// Fit original `(orig_w, orig_h)` proportionally into `(max_w, max_h)` without distortion or overflow.
+pub fn fit_media_dimensions(orig: Option<(u32, u32)>, max_w: u32, max_h: u32) -> (u32, u32) {
+   let Some((ow, oh)) = orig.filter(|&(w, h)| w > 0 && h > 0) else {
+      return (max_w.min(280), max_h.min(240));
+   };
+   let scale = (max_w as f32 / ow as f32)
+      .min(max_h as f32 / oh as f32)
+      .min(1.0);
+   let w = ((ow as f32) * scale).round().max(48.0) as u32;
+   let h = ((oh as f32) * scale).round().max(48.0) as u32;
+   (w, h)
+}
+
 /// Return an inline `Component::Image` preview `(url, width, height)` ONLY for
 /// Discord CDN/proxy static images and video thumbnails (ignoring GIFs and stickers).
-pub fn media_preview_url(url: &str) -> Option<(String, u32, u32)> {
-   let is_discord_cdn = url.starts_with("https://cdn.discordapp.com/")
-      || url.starts_with("https://media.discordapp.net/")
-      || url.starts_with("https://images-ext-1.discordapp.net/")
-      || url.starts_with("https://images-ext-2.discordapp.net/");
+pub fn media_preview_url(url: &str, orig_dims: Option<(u32, u32)>) -> Option<(String, u32, u32)> {
+   let is_ext_proxy = url.starts_with("https://images-ext-1.discordapp.net/external/")
+      || url.starts_with("https://images-ext-2.discordapp.net/external/");
+   let is_discord_cdn = is_ext_proxy
+      || url.starts_with("https://cdn.discordapp.com/")
+      || url.starts_with("https://media.discordapp.net/");
    if !is_discord_cdn || url.contains("/stickers/") {
       return None;
    }
    let ext = url_path_ext(url);
+   if ext == "gif" || url.to_ascii_lowercase().contains(".gif") {
+      return None;
+   }
+   let (w, h) = fit_media_dimensions(orig_dims, 380, 260);
+   if is_ext_proxy {
+      return Some((url.to_owned(), w, h));
+   }
    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif") {
-      return Some((url.to_owned(), 360, 200));
+      return Some((url.to_owned(), w, h));
    }
    // Discord media proxy serves static WebP thumbnails for video attachments
    if matches!(ext.as_str(), "mp4" | "mov" | "webm") {
       let proxied = url.replacen("https://cdn.discordapp.com/", "https://media.discordapp.net/", 1);
       let sep = if proxied.contains('?') { '&' } else { '?' };
-      return Some((format!("{proxied}{sep}format=webp&width=640&height=360"), 360, 200));
+      let (vw, vh) = fit_media_dimensions(orig_dims.or(Some((16, 9))), 380, 220);
+      return Some((format!("{proxied}{sep}format=webp&width=640&height=360"), vw, vh));
    }
    None
 }
@@ -597,7 +631,8 @@ fn parse_table_cells(line: &str) -> Vec<String> {
       .collect()
 }
 
-/// Format Markdown table lines into an aligned Unicode box-drawing monospaced table.
+/// Format Markdown table lines into an aligned ASCII monospaced table bounded to 74 chars
+/// so it never soft-wraps or misaligns inside a modal code block.
 pub fn format_markdown_table(lines: &[&str]) -> String {
    let mut rows: Vec<Vec<String>> = Vec::new();
    for &line in lines {
@@ -616,39 +651,48 @@ pub fn format_markdown_table(lines: &[&str]) -> String {
    if col_count == 0 {
       return String::new();
    }
-   let mut widths = vec![1usize; col_count];
+   let mut widths = vec![3usize; col_count];
    for row in &rows {
       for (i, cell) in row.iter().enumerate() {
-         widths[i] = widths[i].max(cell.chars().count()).min(42);
+         widths[i] = widths[i].max(cell.chars().count());
+      }
+   }
+   // Total width = sum(widths) + 3 * col_count + 1; keep <= 74 so it never wraps.
+   let overhead = 3 * col_count + 1;
+   let max_content = 74usize.saturating_sub(overhead).max(col_count * 4);
+   while widths.iter().sum::<usize>() > max_content {
+      if let Some((idx, _)) = widths.iter().enumerate().max_by_key(|&(_, w)| w) {
+         if widths[idx] <= 4 {
+            break;
+         }
+         widths[idx] -= 1;
+      } else {
+         break;
       }
    }
 
-   let border = |left: char, mid: char, right: char| -> String {
-      let mut s = String::new();
-      s.push(left);
-      for (i, &w) in widths.iter().enumerate() {
-         if i > 0 {
-            s.push(mid);
-         }
+   let sep_line = || -> String {
+      let mut s = String::from("+");
+      for &w in &widths {
          for _ in 0..(w + 2) {
-            s.push('─');
+            s.push('-');
          }
+         s.push('+');
       }
-      s.push(right);
       s
    };
 
    let mut out = String::new();
-   out.push_str(&border('┌', '┬', '┐'));
+   out.push_str(&sep_line());
    out.push('\n');
    for (r_idx, row) in rows.iter().enumerate() {
-      out.push('│');
+      out.push('|');
       for (c_idx, &w) in widths.iter().enumerate() {
          let raw = row.get(c_idx).map(String::as_str).unwrap_or("");
          let char_len = raw.chars().count();
          let cell = if char_len > w {
             let clipped: String = raw.chars().take(w.saturating_sub(1)).collect();
-            format!("{clipped}…")
+            format!("{clipped}~")
          } else {
             raw.to_owned()
          };
@@ -658,15 +702,15 @@ pub fn format_markdown_table(lines: &[&str]) -> String {
          for _ in 0..=pad {
             out.push(' ');
          }
-         out.push('│');
+         out.push('|');
       }
       out.push('\n');
       if r_idx == 0 && rows.len() > 1 {
-         out.push_str(&border('├', '┼', '┤'));
+         out.push_str(&sep_line());
          out.push('\n');
       }
    }
-   out.push_str(&border('└', '┴', '┘'));
+   out.push_str(&sep_line());
    out
 }
 
