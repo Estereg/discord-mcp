@@ -436,6 +436,7 @@ pub fn media_preview_url(url: &str) -> Option<(String, u32, u32)> {
 
 /// Strip bare `http(s)://...` URLs and orphan separators from display text when links
 /// are already rendered as clickable buttons.
+#[allow(dead_code)]
 pub fn strip_bare_urls(input: &str) -> String {
    let mut kept = Vec::new();
    for word in input.split_whitespace() {
@@ -554,6 +555,7 @@ pub fn strip_inline_markdown(input: &str) -> String {
 }
 
 /// Split a bullet line like `**Title:** rest` into `(Some("Title"), "rest")`.
+#[allow(dead_code)]
 pub fn split_bold_lead(line: &str) -> (Option<String>, String) {
    let trimmed = line.trim();
    if let Some(after_open) = trimmed.strip_prefix("**") {
@@ -566,6 +568,142 @@ pub fn split_bold_lead(line: &str) -> (Option<String>, String) {
       }
    }
    (None, strip_inline_markdown(trimmed))
+}
+
+/// Remove unsafe control characters while preserving tabs and newlines.
+pub fn sanitize_report_text(input: &str) -> String {
+   input
+      .chars()
+      .filter(|&c| !c.is_control() || matches!(c, '\n' | '\t'))
+      .collect()
+}
+
+/// Returns true if a line looks like a Markdown table separator (`| --- | :---: |`).
+pub fn is_table_separator_line(line: &str) -> bool {
+   let trimmed = line.trim();
+   if !trimmed.contains('|') || !trimmed.contains('-') {
+      return false;
+   }
+   trimmed
+      .chars()
+      .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn parse_table_cells(line: &str) -> Vec<String> {
+   let trimmed = line.trim().trim_start_matches('|').trim_end_matches('|');
+   trimmed
+      .split('|')
+      .map(|c| strip_inline_markdown(c.trim()))
+      .collect()
+}
+
+/// Format Markdown table lines into an aligned Unicode box-drawing monospaced table.
+pub fn format_markdown_table(lines: &[&str]) -> String {
+   let mut rows: Vec<Vec<String>> = Vec::new();
+   for &line in lines {
+      if is_table_separator_line(line) {
+         continue;
+      }
+      let cells = parse_table_cells(line);
+      if !cells.is_empty() {
+         rows.push(cells);
+      }
+   }
+   if rows.is_empty() {
+      return String::new();
+   }
+   let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+   if col_count == 0 {
+      return String::new();
+   }
+   let mut widths = vec![1usize; col_count];
+   for row in &rows {
+      for (i, cell) in row.iter().enumerate() {
+         widths[i] = widths[i].max(cell.chars().count()).min(42);
+      }
+   }
+
+   let border = |left: char, mid: char, right: char| -> String {
+      let mut s = String::new();
+      s.push(left);
+      for (i, &w) in widths.iter().enumerate() {
+         if i > 0 {
+            s.push(mid);
+         }
+         for _ in 0..(w + 2) {
+            s.push('─');
+         }
+      }
+      s.push(right);
+      s
+   };
+
+   let mut out = String::new();
+   out.push_str(&border('┌', '┬', '┐'));
+   out.push('\n');
+   for (r_idx, row) in rows.iter().enumerate() {
+      out.push('│');
+      for (c_idx, &w) in widths.iter().enumerate() {
+         let raw = row.get(c_idx).map(String::as_str).unwrap_or("");
+         let char_len = raw.chars().count();
+         let cell = if char_len > w {
+            let clipped: String = raw.chars().take(w.saturating_sub(1)).collect();
+            format!("{clipped}…")
+         } else {
+            raw.to_owned()
+         };
+         let pad = w.saturating_sub(cell.chars().count());
+         out.push(' ');
+         out.push_str(&cell);
+         for _ in 0..=pad {
+            out.push(' ');
+         }
+         out.push('│');
+      }
+      out.push('\n');
+      if r_idx == 0 && rows.len() > 1 {
+         out.push_str(&border('├', '┼', '┤'));
+         out.push('\n');
+      }
+   }
+   out.push_str(&border('└', '┴', '┘'));
+   out
+}
+
+/// Split a Markdown report into top-level `(title, markdown_body)` sections by `#` / `##` headings,
+/// ignoring heading markers inside fenced code blocks.
+pub fn split_report_sections(body: &str) -> Vec<(String, String)> {
+   let mut sections: Vec<(String, String)> = Vec::new();
+   let mut cur_title = String::new();
+   let mut cur_lines: Vec<&str> = Vec::new();
+   let mut in_code = false;
+
+   for line in body.lines() {
+      let trimmed = line.trim();
+      if trimmed.starts_with("```") {
+         in_code = !in_code;
+         cur_lines.push(line);
+         continue;
+      }
+      if !in_code {
+         if let Some(heading) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("# "))
+         {
+            if !cur_title.is_empty() || cur_lines.iter().any(|l| !l.trim().is_empty()) {
+               sections.push((cur_title, cur_lines.join("\n")));
+            }
+            cur_title = strip_inline_markdown(heading.trim());
+            cur_lines = Vec::new();
+            continue;
+         }
+      }
+      cur_lines.push(line);
+   }
+   if !cur_title.is_empty() || cur_lines.iter().any(|l| !l.trim().is_empty()) {
+      sections.push((cur_title, cur_lines.join("\n")));
+   }
+   sections
 }
 
 #[cfg(test)]

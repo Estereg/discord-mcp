@@ -173,7 +173,10 @@ fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(vec![json!({
                 "role": "user",
                 "content": { "type": "text", "text": format!(
-                    "Read the latest {limit} messages from Discord channel {channel_id}, then write a concise digest in {target_lang}. {focus_line}Include decisions, action items, dates, links, and unresolved questions. Do not invent information."
+                    "Read the latest {limit} messages from Discord channel {channel_id}, then write a complete, lossless digest in {target_lang}. {focus_line}\
+                    Preserve 100% of facts, decisions, action items, dates, numbers, names, caveats, and unresolved questions without omitting details for brevity. \
+                    Place every link and media reference inline where it is discussed rather than grouping links at the end. \
+                    Organize into clear ## sections and verify every detail against the source without inventing information."
                 ) }
             })])
         }
@@ -186,7 +189,8 @@ fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(vec![json!({
                 "role": "user",
                 "content": { "type": "text", "text": format!(
-                    "{instruction}\n\nDiscord message:\n{message}\n\nAnswer in {target_lang} and preserve links, names, numbers, and uncertainty."
+                    "{instruction}\n\nDiscord message:\n{message}\n\n\
+                    Answer in {target_lang}. Preserve 100% of original facts, nuances, names, numbers, dates, technical terms, uncertainty, and inline links without omitting or inventing information."
                 ) }
             })])
         }

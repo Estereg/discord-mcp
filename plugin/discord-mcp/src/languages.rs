@@ -265,27 +265,29 @@ pub fn filter_languages(query: &str) -> Vec<&'static Language> {
    prefix_matches
 }
 
+/// Universal AI instructions applied across all tasks to guarantee lossless fidelity,
+/// zero hallucinations, contextual inline resources, and clean structured formatting.
+pub const UNIVERSAL_AI_RULES: &str = "\
+Universal rules (mandatory):\n\
+- Maximum fidelity: preserve 100% of original facts, concepts, arguments, definitions, examples, numbers, prices, dates, times, names, handles, caveats, exceptions, and references.\n\
+- Zero omissions: never drop details for being secondary, specific, or technical. Only remove pure verbatim repetition that adds no nuance.\n\
+- Zero hallucinations: never invent facts, URLs, or resources, and never present assumptions as facts. Preserve uncertainty and open questions explicitly.\n\
+- Contextual inline resources: ALWAYS place links as [descriptive label](exact_url), images, videos, and references inline at the exact sentence or bullet where they are discussed. NEVER group links or media into a trailing 'Useful links', 'Resources', or 'Attachments' section.\n\
+- Clean adaptive structure: use clear ## headings for major sections, concise bullets, Markdown tables for comparisons/metrics, fenced code blocks for code/commands/formulas, and > blockquotes for notable quotes.\n\
+- No filler: omit prefaces, meta-commentary, and repetitive conclusions.\n\
+- Self-check before answering: verify every fact, number, date, name, and URL against the source so nothing is lost or fabricated.";
+
 /// Build an internal English prompt for summarizing a Discord message.
-/// The prompt itself is always in English, while strictly instructing the AI
-/// to write the summary in the globally selected language `lang`.
-pub fn build_summary_prompt(content: &str, lang: &Language) -> String {
-   let char_len = content.chars().count();
-   let length_guidance = if char_len < 160 {
-      "The message is short: summarize it in one clear, direct sentence."
-   } else if char_len < 600 {
-      "The message is medium-length: summarize it in 2 to 3 concise sentences."
-   } else {
-      "The message is long: provide a brief synthesis followed by 3 to 5 concise bullet points covering the key details."
-   };
+/// Condenses and reorganizes without deleting information, prioritizing completeness over brevity.
+pub fn build_summary_prompt(_content: &str, lang: &Language) -> String {
    format!(
-      "Produce a faithful, high-quality summary of the following Discord message.\n\
-      Strict rules:\n\
-      1. Identify the main ideas and preserve all relevant details, dates, numbers, names, and decisions.\n\
-      2. Remove repetition, filler, and redundancies.\n\
-      3. Preserve the original context, tone, and meaning. Do NOT invent or assume any information not present in the message.\n\
-      4. {length_guidance}\n\
-      5. Write the entire summary strictly in {} ({}, code {}).\n\
-      6. Return only the final summary, with no preface or meta-commentary.",
+      "Condense and reorganize the following Discord message into a clear, lossless summary.\n\
+      Task rules:\n\
+      1. Optimize wording and structure without deleting any information. Retain 100% of facts, arguments, definitions, examples, numbers, dates, names, caveats, and decisions.\n\
+      2. Prioritize informational completeness over brevity: if the message is dense, make the summary as thorough as needed.\n\
+      3. Preserve causal links, nuances, tone, and all URLs inline where relevant.\n\
+      4. Write the entire summary strictly in {} ({}, code {}).\n\n\
+      {UNIVERSAL_AI_RULES}",
       lang.en, lang.native, lang.code
    )
 }
@@ -293,9 +295,13 @@ pub fn build_summary_prompt(content: &str, lang: &Language) -> String {
 /// Build an internal English prompt for explaining a Discord message in `lang`.
 pub fn build_explain_prompt(lang: &Language) -> String {
    format!(
-      "Briefly and clearly explain what the following Discord message means, preserving its original context without inventing information.\n\
-      Write the entire explanation strictly in {} ({}, code {}).\n\
-      Return only the final explanation, with no preface or meta-commentary.",
+      "Explain every concept, claim, term, and reference in the following Discord message with clarity, depth, and precision.\n\
+      Task rules:\n\
+      1. Cover 100% of the concepts and details in the original message. Simplify language difficulty without reducing the amount of information.\n\
+      2. Add brief examples, analogies, or background context only when they genuinely clarify the topic, and clearly label added context so it is never confused with the original message.\n\
+      3. Preserve all links, numbers, dates, names, and technical terms inline.\n\
+      4. Write the entire explanation strictly in {} ({}, code {}).\n\n\
+      {UNIVERSAL_AI_RULES}",
       lang.en, lang.native, lang.code
    )
 }
@@ -303,26 +309,29 @@ pub fn build_explain_prompt(lang: &Language) -> String {
 /// Build an internal English prompt for summarizing recent messages from a Discord channel.
 pub fn build_channel_digest_prompt(lang: &Language) -> String {
    format!(
-      "Summarize the main topics, announcements, decisions, dates, and useful links from the following recent Discord channel messages.\n\
-      Strict rules:\n\
-      1. Group related points cleanly and avoid repetition.\n\
-      2. Preserve exact dates, deadlines, and URLs present in the messages.\n\
-      3. Never invent information not present in the messages.\n\
-      4. Keep the summary concise, structured, and easy to scan.\n\
-      5. Write the entire response strictly in {} ({}, code {}).",
+      "Synthesize and organize the following recent Discord channel messages into a complete, lossless channel digest.\n\
+      Task rules:\n\
+      1. Group related discussions into clear thematic ## sections (2 to 8 top-level ## sections depending on topic diversity) so each section can be navigated directly.\n\
+      2. Condense phrasing and eliminate pure repetition WITHOUT removing any information: preserve 100% of announcements, arguments, opinions, questions, answers, decisions, numbers, prices, dates, deadlines, handles, caveats, exceptions, and technical details.\n\
+      3. Prioritize informational completeness over brevity: if there are many distinct facts, cover all of them cleanly.\n\
+      4. Use Markdown tables whenever comparing options, prices, metrics, or schedules.\n\
+      5. Keep every URL, image URL, video URL, and reference INLINE right inside the exact bullet or sentence where it is discussed (e.g. [label](url) or the exact media URL on the line immediately following the point). NEVER create a 'Useful links', 'Resources', or 'Attachments' section at the end.\n\
+      6. Write the entire digest strictly in {} ({}, code {}).\n\n\
+      {UNIVERSAL_AI_RULES}",
       lang.en, lang.native, lang.code
    )
 }
 
 pub fn build_translate_prompt(lang: &Language) -> String {
    format!(
-      "Automatically detect the source language of the following Discord message and translate it naturally and accurately into the target language: {} ({}, code {}).\n\
-      Strict rules:\n\
-      1. Faithfully preserve the meaning, context, tone, register (formal/informal), technical terminology, and intent of the original message.\n\
-      2. Avoid stiff or overly literal translations; adapt idioms and phrasing so they sound natural in the target language.\n\
-      3. Preserve Markdown formatting, line breaks, mentions, URLs, code blocks, and emojis as they appear.\n\
-      4. If the message is already completely in the target language, state that briefly or return the clean text unchanged.\n\
-      5. Return only the final translation, with no preface, notes, or extra commentary.",
+      "Detect the source language of the following Discord message and produce a complete, faithful, natural translation into {} ({}, code {}).\n\
+      Task rules:\n\
+      1. Translate 100% of the content without omitting, summarizing, simplifying, or altering any detail.\n\
+      2. Preserve exact meaning, context, intent, tone, register, nuances, and technical terminology.\n\
+      3. Use natural, fluent phrasing in the target language rather than stiff literal translation.\n\
+      4. Preserve all Markdown formatting, tables, formulas, code blocks, line breaks, mentions, timestamps, URLs, and emojis intact.\n\
+      5. If the message is already completely in the target language, return it cleanly unchanged.\n\
+      6. Return only the final translation, with no preface or commentary.",
       lang.en, lang.native, lang.code
    )
 }
@@ -358,11 +367,21 @@ mod tests {
    }
 
    #[test]
-   fn summary_prompt_adapts_to_length() {
+   fn prompts_enforce_lossless_fidelity_and_inline_resources() {
       let es = find_by_code("es").unwrap();
-      assert!(build_summary_prompt("Short", es).contains("one clear, direct sentence"));
-      assert!(build_summary_prompt("Short", es).contains("Spanish (Español, code es)"));
-      assert!(build_summary_prompt(&"a".repeat(250), es).contains("2 to 3 concise sentences"));
-      assert!(build_summary_prompt(&"a".repeat(800), es).contains("3 to 5 concise bullet points"));
+      let summary = build_summary_prompt("Short", es);
+      assert!(summary.contains("100%"));
+      assert!(summary.contains("Spanish (Español, code es)"));
+      assert!(summary.contains("Contextual inline resources"));
+
+      let digest = build_channel_digest_prompt(es);
+      assert!(digest.contains("NEVER create a 'Useful links'"));
+      assert!(digest.contains("100%"));
+
+      let translate = build_translate_prompt(es);
+      assert!(translate.contains("Translate 100%"));
+
+      let explain = build_explain_prompt(es);
+      assert!(explain.contains("Cover 100%"));
    }
 }

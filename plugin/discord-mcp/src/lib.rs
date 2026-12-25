@@ -18,14 +18,16 @@ use util::{
    collect_mention_ids,
    encode_base64,
    extract_links,
+   format_markdown_table,
    friendly_link_label,
    is_channel_blocked,
    is_loopback_url,
+   is_table_separator_line,
    media_preview_url,
    normalize_url_key,
    resolve_discord_syntax,
-   split_bold_lead,
-   strip_bare_urls,
+   sanitize_report_text,
+   split_report_sections,
    strip_inline_markdown,
    truncate_utf8,
    url_encode,
@@ -47,6 +49,7 @@ use sunbird::plugin::{
    ui::{
       Action,
       Align,
+      Badge,
       Button,
       ButtonStyle,
       Choice,
@@ -455,6 +458,7 @@ enum Hook {
    StatusClose,
    CenterDialog,
    CenterClose,
+   ReportTabSelect,
    CenterAction(u16),
    ReportLink(u16),
 }
@@ -504,6 +508,7 @@ impl From<Hook> for u32 {
          Hook::StatusClose => 40,
          Hook::CenterDialog => 41,
          Hook::CenterClose => 42,
+         Hook::ReportTabSelect => 43,
          Hook::CenterAction(idx) => CENTER_ACTION_BASE + u32::from(idx),
          Hook::ReportLink(idx) => REPORT_LINK_BASE + u32::from(idx),
       }
@@ -559,6 +564,7 @@ impl TryFrom<u32> for Hook {
          40 => Ok(Hook::StatusClose),
          41 => Ok(Hook::CenterDialog),
          42 => Ok(Hook::CenterClose),
+         43 => Ok(Hook::ReportTabSelect),
          _ => Err(()),
       }
    }
@@ -588,10 +594,16 @@ struct CustomModalState {
 }
 
 struct ReportModalState {
-   _mounted:   Mounted,
-   body:       String,
-   links:      Vec<String>,
-   channel_id: Option<String>,
+   _mounted:         Mounted,
+   body:             String,
+   sections:         Vec<(String, String)>,
+   selected_tab:     String,
+   tabs_node:        Option<Node>,
+   tab_entries:      Vec<SelectEntry>,
+   content_col:      Node,
+   content_children: Vec<Node>,
+   links:            Vec<String>,
+   channel_id:       Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,7 +744,12 @@ fn save_last_target_lang(code: &str) {
    }
 }
 
-fn push_report_text(root: &Node, value: String, style: TextStyle) {
+fn push_tracked(root: &Node, children: &mut Vec<Node>, node: Node) {
+   root.insert(&node, None);
+   children.push(node);
+}
+
+fn push_report_text(root: &Node, children: &mut Vec<Node>, value: String, style: TextStyle) {
    if value.is_empty() {
       return;
    }
@@ -740,16 +757,60 @@ fn push_report_text(root: &Node, value: String, style: TextStyle) {
       Hook::ReportDialog.into(),
       &Component::Text(Text { value, style, color: None }),
    ) {
-      root.insert(&n, None);
+      push_tracked(root, children, n);
    }
 }
 
-fn push_report_link(root: &Node, links: &mut Vec<String>, label: String, url: String) {
-   let key = normalize_url_key(&url);
-   if links.iter().any(|existing| normalize_url_key(existing) == key) {
+fn push_report_code(root: &Node, children: &mut Vec<Node>, code: String, highlight: bool) {
+   if code.is_empty() {
       return;
    }
-   if let Some((preview_url, width, height)) = media_preview_url(&url) {
+   if let Ok(n) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Text(Text {
+         value: code,
+         style: TextStyle::Code,
+         color: None,
+      }),
+   ) {
+      if highlight {
+         let _ = n.set_code_highlight(true);
+      }
+      push_tracked(root, children, n);
+   }
+}
+
+fn push_report_markup(root: &Node, children: &mut Vec<Node>, markdown: String) {
+   let trimmed = markdown.trim();
+   if trimmed.is_empty() {
+      return;
+   }
+   match Node::create_markup(Hook::ReportDialog.into(), trimmed) {
+      Ok(n) => push_tracked(root, children, n),
+      Err(_) => push_report_text(root, children, strip_inline_markdown(trimmed), TextStyle::Body),
+   }
+}
+
+fn push_contextual_media(
+   root: &Node,
+   children: &mut Vec<Node>,
+   links: &mut Vec<String>,
+   seen_media: &mut Vec<String>,
+   label: String,
+   url: String,
+   always_button: bool,
+) {
+   let key = normalize_url_key(&url);
+   let preview = media_preview_url(&url);
+   if preview.is_none() && !always_button {
+      return;
+   }
+   if seen_media.iter().any(|existing| existing == &key) {
+      return;
+   }
+   seen_media.push(key);
+
+   if let Some((preview_url, width, height)) = preview {
       if let Ok(img) = Node::create(
          Hook::ReportDialog.into(),
          &Component::Image(Image {
@@ -758,11 +819,10 @@ fn push_report_link(root: &Node, links: &mut Vec<String>, label: String, url: St
             height,
          }),
       ) {
-         root.insert(&img, None);
+         push_tracked(root, children, img);
       }
    }
    if links.len() >= 512 {
-      push_report_text(root, label, TextStyle::Muted);
       return;
    }
    let idx = links.len() as u16;
@@ -782,7 +842,7 @@ fn push_report_link(root: &Node, links: &mut Vec<String>, label: String, url: St
          disabled: false,
       }),
    ) {
-      root.insert(&btn, None);
+      push_tracked(root, children, btn);
    }
 }
 
@@ -793,276 +853,164 @@ struct ResolvedEntities {
    roles:    Vec<(String, String)>,
 }
 
-fn render_markdown_to_nodes(
+fn render_rich_markdown_into(
    root: &Node,
-   body: &str,
-   entities: &ResolvedEntities,
+   children: &mut Vec<Node>,
+   markdown: &str,
    links: &mut Vec<String>,
+   seen_media: &mut Vec<String>,
 ) {
-   let now_ms = host::now();
-   let now_secs = (now_ms / 1000) as i64;
-   let offset_secs = i64::from(host::local_offset(now_ms).unwrap_or(0));
-   let normalized = resolve_discord_syntax(
-      body,
-      &entities.users,
-      &entities.channels,
-      &entities.roles,
-      offset_secs,
-      now_secs,
-   );
-
-   let mut in_code = false;
-   let mut in_multiline_quote = false;
-   let mut code_buf = String::new();
-   let mut plain_buf = String::new();
+   let lines: Vec<&str> = markdown.lines().collect();
+   let mut i = 0usize;
+   let mut markup_buf = String::new();
    let mut has_content = false;
 
-   let flush_plain = |buf: &mut String, has_content: &mut bool| {
+   let flush_markup = |buf: &mut String, has_content: &mut bool, children: &mut Vec<Node>| {
       let trimmed = buf.trim();
       if !trimmed.is_empty() {
-         push_report_text(root, trimmed.to_owned(), TextStyle::Body);
+         push_report_markup(root, children, trimmed.to_owned());
          *has_content = true;
       }
       buf.clear();
    };
 
-   for raw_line in normalized.lines() {
+   while i < lines.len() {
+      let raw_line = lines[i];
       let trimmed = raw_line.trim();
 
+      // Fenced code blocks -> syntax-highlighted native Code node
       if trimmed.starts_with("```") {
-         flush_plain(&mut plain_buf, &mut has_content);
-         if in_code {
-            let code = code_buf.trim_end().to_owned();
-            if !code.is_empty() {
-               push_report_text(root, code, TextStyle::Code);
-               has_content = true;
+         flush_markup(&mut markup_buf, &mut has_content, children);
+         i += 1;
+         let mut code_buf = String::new();
+         while i < lines.len() && !lines[i].trim().starts_with("```") {
+            if !code_buf.is_empty() {
+               code_buf.push('\n');
             }
-            code_buf.clear();
-            in_code = false;
-         } else {
-            in_code = true;
+            code_buf.push_str(lines[i]);
+            i += 1;
+         }
+         if i < lines.len() {
+            i += 1; // skip closing fence
+         }
+         let code = code_buf.trim_end().to_owned();
+         if !code.is_empty() {
+            push_report_code(root, children, code, true);
+            has_content = true;
          }
          continue;
       }
 
-      if in_code {
-         if !code_buf.is_empty() {
-            code_buf.push('\n');
+      // Markdown tables (`| a | b |` followed by `| --- | --- |`)
+      if trimmed.contains('|') && i + 1 < lines.len() && is_table_separator_line(lines[i + 1]) {
+         flush_markup(&mut markup_buf, &mut has_content, children);
+         let mut table_lines = vec![raw_line, lines[i + 1]];
+         i += 2;
+         while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty() || !t.contains('|') {
+               break;
+            }
+            table_lines.push(lines[i]);
+            i += 1;
          }
-         code_buf.push_str(raw_line);
-         continue;
-      }
-
-      if in_multiline_quote {
-         flush_plain(&mut plain_buf, &mut has_content);
-         let clean = strip_inline_markdown(trimmed);
-         push_report_text(root, format!("│ {clean}"), TextStyle::Muted);
-         for (lbl, u) in extract_links(trimmed) {
-            push_report_link(root, links, lbl, u);
+         let formatted = format_markdown_table(&table_lines);
+         if !formatted.is_empty() {
+            push_report_code(root, children, formatted, false);
+            has_content = true;
          }
-         has_content = true;
          continue;
       }
 
-      if trimmed.is_empty() {
-         flush_plain(&mut plain_buf, &mut has_content);
-         continue;
-      }
-
+      // Horizontal rule
       if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-         flush_plain(&mut plain_buf, &mut has_content);
+         flush_markup(&mut markup_buf, &mut has_content, children);
          if has_content {
             if let Ok(div) = Node::create(Hook::ReportDialog.into(), &Component::Divider) {
-               root.insert(&div, None);
+               push_tracked(root, children, div);
             }
          }
+         i += 1;
          continue;
       }
 
-      // Standalone URL line -> inline preview (if image/GIF/video) + clickable button
+      // Standalone URL line -> contextual media preview or clickable link button right here
       if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && !trimmed.contains(' ') {
-         flush_plain(&mut plain_buf, &mut has_content);
+         flush_markup(&mut markup_buf, &mut has_content, children);
          let url = trimmed
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '>'))
             .to_owned();
-         push_report_link(root, links, friendly_link_label(&url), url);
+         push_contextual_media(root, children, links, seen_media, friendly_link_label(&url), url, true);
          has_content = true;
+         i += 1;
          continue;
       }
 
-      // Discord subtext (`-# small muted line`)
-      if let Some(sub_raw) = trimmed.strip_prefix("-# ") {
-         flush_plain(&mut plain_buf, &mut has_content);
-         let clean = strip_inline_markdown(sub_raw.trim());
-         push_report_text(root, clean, TextStyle::Label);
-         for (lbl, u) in extract_links(sub_raw) {
-            push_report_link(root, links, lbl, u);
+      // Blank line separates paragraphs cleanly
+      if trimmed.is_empty() {
+         flush_markup(&mut markup_buf, &mut has_content, children);
+         i += 1;
+         continue;
+      }
+
+      // Check if this line references an inline image/video URL so we can place the preview
+      // immediately below this exact paragraph/bullet.
+      let line_media: Vec<(String, String)> = extract_links(trimmed)
+         .into_iter()
+         .filter(|(_, u)| media_preview_url(u).is_some())
+         .collect();
+
+      if !markup_buf.is_empty() {
+         markup_buf.push('\n');
+      }
+      markup_buf.push_str(raw_line);
+
+      if !line_media.is_empty() {
+         flush_markup(&mut markup_buf, &mut has_content, children);
+         for (lbl, u) in line_media {
+            push_contextual_media(root, children, links, seen_media, lbl, u, false);
          }
-         has_content = true;
-         continue;
       }
 
-      // Multi-line blockquote (`>>> ...`)
-      if let Some(quote_raw) = trimmed.strip_prefix(">>> ") {
-         flush_plain(&mut plain_buf, &mut has_content);
-         in_multiline_quote = true;
-         let clean = strip_inline_markdown(quote_raw.trim());
-         push_report_text(root, format!("│ {clean}"), TextStyle::Muted);
-         for (lbl, u) in extract_links(quote_raw) {
-            push_report_link(root, links, lbl, u);
-         }
-         has_content = true;
-         continue;
-      }
+      i += 1;
+   }
 
-      // Markdown headings: #, ##, ###, ####
-      if let Some(heading_raw) = trimmed
-         .strip_prefix("#### ")
-         .or_else(|| trimmed.strip_prefix("### "))
-         .or_else(|| trimmed.strip_prefix("## "))
-         .or_else(|| trimmed.strip_prefix("# "))
-      {
-         flush_plain(&mut plain_buf, &mut has_content);
-         if has_content {
+   flush_markup(&mut markup_buf, &mut has_content, children);
+}
+
+fn populate_report_content(
+   content_col: &Node,
+   sections: &[(String, String)],
+   selected_tab: &str,
+   links: &mut Vec<String>,
+   children: &mut Vec<Node>,
+) {
+   for child in children.drain(..) {
+      content_col.remove(&child);
+   }
+   links.clear();
+   let mut seen_media = Vec::new();
+
+   if selected_tab == "all" || sections.len() <= 1 {
+      for (idx, (sec_title, sec_body)) in sections.iter().enumerate() {
+         if idx > 0 {
             if let Ok(div) = Node::create(Hook::ReportDialog.into(), &Component::Divider) {
-               root.insert(&div, None);
+               push_tracked(content_col, children, div);
             }
          }
-         let clean = strip_inline_markdown(heading_raw.trim());
-         push_report_text(root, clean, TextStyle::Heading);
-         has_content = true;
-         continue;
-      }
-
-      // Single-line blockquote (`> ...`)
-      if let Some(quote_raw) = trimmed.strip_prefix("> ") {
-         flush_plain(&mut plain_buf, &mut has_content);
-         let clean = strip_inline_markdown(quote_raw.trim());
-         push_report_text(root, format!("│ {clean}"), TextStyle::Muted);
-         for (lbl, u) in extract_links(quote_raw) {
-            push_report_link(root, links, lbl, u);
+         if !sec_title.is_empty() {
+            push_report_text(content_col, children, sec_title.clone(), TextStyle::Heading);
          }
-         has_content = true;
-         continue;
+         render_rich_markdown_into(content_col, children, sec_body, links, &mut seen_media);
       }
-
-      // Indented sub-bullet (`  - ...` or `  * ...`)
-      let leading_spaces = raw_line.len() - raw_line.trim_start().len();
-      if leading_spaces >= 2 {
-         if let Some(sub_raw) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-            flush_plain(&mut plain_buf, &mut has_content);
-            let item_links = extract_links(sub_raw);
-            let clean = strip_inline_markdown(sub_raw.trim());
-            let clean_no_urls = if item_links.is_empty() {
-               clean.clone()
-            } else {
-               strip_bare_urls(&clean)
-            };
-            if item_links.len() == 1 && (clean_no_urls.is_empty() || clean_no_urls == item_links[0].0) {
-               push_report_link(root, links, item_links[0].0.clone(), item_links[0].1.clone());
-            } else {
-               if !clean_no_urls.is_empty() {
-                  push_report_text(root, format!("    ◦ {clean_no_urls}"), TextStyle::Muted);
-               }
-               for (lbl, u) in item_links {
-                  push_report_link(root, links, lbl, u);
-               }
-            }
-            has_content = true;
-            continue;
+   } else if let Ok(sec_idx) = selected_tab.parse::<usize>() {
+      if let Some((sec_title, sec_body)) = sections.get(sec_idx) {
+         if !sec_title.is_empty() {
+            push_report_text(content_col, children, sec_title.clone(), TextStyle::Heading);
          }
+         render_rich_markdown_into(content_col, children, sec_body, links, &mut seen_media);
       }
-
-      // Top-level bullet (`- ...` or `* ...` or `• ...`)
-      if let Some(item_raw) = trimmed
-         .strip_prefix("- ")
-         .or_else(|| trimmed.strip_prefix("* "))
-         .or_else(|| trimmed.strip_prefix("• "))
-      {
-         flush_plain(&mut plain_buf, &mut has_content);
-         let item_links = extract_links(item_raw);
-         let (lead, rest) = split_bold_lead(item_raw);
-         let rest_no_urls = if item_links.is_empty() {
-            rest.clone()
-         } else {
-            strip_bare_urls(&rest)
-         };
-         if let Some(title) = lead {
-            if item_links.len() == 1 && (rest_no_urls.is_empty() || rest_no_urls == item_links[0].0) {
-               push_report_link(root, links, title, item_links[0].1.clone());
-            } else {
-               push_report_text(root, format!("• {title}"), TextStyle::Body);
-               if !rest_no_urls.is_empty() {
-                  push_report_text(root, format!("  {rest_no_urls}"), TextStyle::Muted);
-               }
-               for (lbl, u) in item_links {
-                  push_report_link(root, links, lbl, u);
-               }
-            }
-         } else if item_links.len() == 1 && (rest_no_urls.is_empty() || rest_no_urls == item_links[0].0) {
-            push_report_link(root, links, item_links[0].0.clone(), item_links[0].1.clone());
-         } else {
-            if !rest_no_urls.is_empty() {
-               push_report_text(root, format!("• {rest_no_urls}"), TextStyle::Body);
-            }
-            for (lbl, u) in item_links {
-               push_report_link(root, links, lbl, u);
-            }
-         }
-         has_content = true;
-         continue;
-      }
-
-      // Numbered list (`1. ...` or indented `  1. ...`)
-      if let Some((num_part, item_raw)) = trimmed.split_once(". ") {
-         if !num_part.is_empty() && num_part.len() <= 3 && num_part.bytes().all(|b| b.is_ascii_digit()) {
-            flush_plain(&mut plain_buf, &mut has_content);
-            let indent = if leading_spaces >= 2 { "   " } else { "" };
-            let item_links = extract_links(item_raw);
-            let (lead, rest) = split_bold_lead(item_raw);
-            if let Some(title) = lead {
-               push_report_text(root, format!("{indent}{num_part}. {title}"), TextStyle::Body);
-               if !rest.is_empty() {
-                  push_report_text(root, format!("{indent}   {rest}"), TextStyle::Muted);
-               }
-            } else {
-               push_report_text(root, format!("{indent}{num_part}. {rest}"), TextStyle::Body);
-            }
-            for (lbl, u) in item_links {
-               push_report_link(root, links, lbl, u);
-            }
-            has_content = true;
-            continue;
-         }
-      }
-
-      // Plain line that may contain inline links
-      let line_links = extract_links(trimmed);
-      if !line_links.is_empty() {
-         flush_plain(&mut plain_buf, &mut has_content);
-         let clean = strip_inline_markdown(trimmed);
-         if line_links.len() == 1 && (clean == line_links[0].0 || clean == line_links[0].1) {
-            push_report_link(root, links, line_links[0].0.clone(), line_links[0].1.clone());
-         } else {
-            push_report_text(root, clean, TextStyle::Body);
-            for (lbl, u) in line_links {
-               push_report_link(root, links, lbl, u);
-            }
-         }
-         has_content = true;
-         continue;
-      }
-
-      if !plain_buf.is_empty() {
-         plain_buf.push('\n');
-      }
-      plain_buf.push_str(&strip_inline_markdown(trimmed));
    }
-
-   if in_code && !code_buf.trim().is_empty() {
-      push_report_text(root, code_buf.trim_end().to_owned(), TextStyle::Code);
-   }
-   flush_plain(&mut plain_buf, &mut has_content);
 }
 
 fn open_report_dialog(
@@ -1077,6 +1025,123 @@ fn open_report_dialog(
    let Ok(root) = Node::create(
       Hook::ReportDialog.into(),
       &Component::Column(Stack {
+         gap: Space::Md,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+
+   let now_ms = host::now();
+   let now_secs = (now_ms / 1000) as i64;
+   let offset_secs = i64::from(host::local_offset(now_ms).unwrap_or(0));
+   let sanitized = sanitize_report_text(&body);
+   let normalized = resolve_discord_syntax(
+      &sanitized,
+      &entities.users,
+      &entities.channels,
+      &entities.roles,
+      offset_secs,
+      now_secs,
+   );
+   let sections = split_report_sections(&normalized);
+
+   // Compact metadata badge bar
+   let badge_parts: Vec<&str> = subtitle
+      .split('·')
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .collect();
+   let titled_sections = sections.iter().filter(|(t, _)| !t.is_empty()).count();
+   if !badge_parts.is_empty() || titled_sections >= 2 {
+      if let Ok(badge_row) = Node::create(
+         Hook::ReportDialog.into(),
+         &Component::Row(Stack {
+            gap: Space::Xs,
+            align: Align::Center,
+            wrap: true,
+         }),
+      ) {
+         let mut inserted_badge = false;
+         for part in badge_parts {
+            if let Ok(b) = Node::create_badge(
+               Hook::ReportDialog.into(),
+               &Badge {
+                  text: part.to_owned(),
+                  color: None,
+               },
+            ) {
+               badge_row.insert(&b, None);
+               inserted_badge = true;
+            }
+         }
+         if titled_sections >= 2 {
+            let sec_label = if active_language().code.starts_with("es") {
+               format!("{titled_sections} secciones")
+            } else {
+               format!("{titled_sections} sections")
+            };
+            if let Ok(b) = Node::create_badge(
+               Hook::ReportDialog.into(),
+               &Badge {
+                  text: sec_label,
+                  color: None,
+               },
+            ) {
+               badge_row.insert(&b, None);
+               inserted_badge = true;
+            }
+         }
+         if inserted_badge {
+            root.insert(&badge_row, None);
+         }
+      }
+   }
+
+   // Interactive section navigation tabs when there are 2+ titled sections
+   let mut tabs_node = None;
+   let mut tab_entries = Vec::new();
+   if titled_sections >= 2 {
+      let all_label = if active_language().code.starts_with("es") {
+         "Todo"
+      } else {
+         "All"
+      };
+      tab_entries.push(SelectEntry {
+         value: "all".to_owned(),
+         label: all_label.to_owned(),
+      });
+      for (idx, (sec_title, _)) in sections.iter().enumerate() {
+         if sec_title.is_empty() {
+            continue;
+         }
+         let short = if sec_title.chars().count() > 26 {
+            let clipped: String = sec_title.chars().take(25).collect();
+            format!("{clipped}…")
+         } else {
+            sec_title.clone()
+         };
+         tab_entries.push(SelectEntry {
+            value: idx.to_string(),
+            label: short,
+         });
+      }
+      if let Ok(t_node) = Node::create_tabs(
+         Hook::ReportTabSelect.into(),
+         &Select {
+            entries: tab_entries.clone(),
+            selected: Some("all".to_owned()),
+         },
+      ) {
+         root.insert(&t_node, None);
+         tabs_node = Some(t_node);
+      }
+   }
+
+   let Ok(content_col) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Column(Stack {
          gap: Space::Sm,
          align: Align::Stretch,
          wrap: false,
@@ -1085,7 +1150,10 @@ fn open_report_dialog(
       return;
    };
    let mut links = Vec::new();
-   render_markdown_to_nodes(&root, &body, entities, &mut links);
+   let mut content_children = Vec::new();
+   populate_report_content(&content_col, &sections, "all", &mut links, &mut content_children);
+   root.insert(&content_col, None);
+
    let Ok(footer) = Node::create(
       Hook::ReportDialog.into(),
       &Component::Row(Stack {
@@ -1147,6 +1215,12 @@ fn open_report_dialog(
          *slot = Some(ReportModalState {
             _mounted: mounted,
             body,
+            sections,
+            selected_tab: "all".to_owned(),
+            tabs_node,
+            tab_entries,
+            content_col,
+            content_children,
             links,
             channel_id,
          });
@@ -2283,8 +2357,8 @@ async fn start_channel_digest(channel_id: String) {
       if trimmed.is_empty() {
          continue;
       }
-      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 2_000));
-      if transcript.len() + line.len() > 64_000 {
+      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 4_000));
+      if transcript.len() + line.len() > 220_000 {
          break;
       }
       transcript.push_str(&line);
@@ -3471,6 +3545,26 @@ impl Plugin for DiscordMcp {
          },
          (Hook::ReportDialog, UiEvent::Dismissed) | (Hook::ReportClose, UiEvent::Press) => {
             REPORT_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::ReportTabSelect, UiEvent::Input(tab_id)) => {
+            REPORT_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.selected_tab = tab_id.clone();
+                  if let Some(t_node) = st.tabs_node.as_ref() {
+                     let _ = t_node.update_tabs(&Select {
+                        entries: st.tab_entries.clone(),
+                        selected: Some(tab_id.clone()),
+                     });
+                  }
+                  populate_report_content(
+                     &st.content_col,
+                     &st.sections,
+                     &st.selected_tab,
+                     &mut st.links,
+                     &mut st.content_children,
+                  );
+               }
+            });
          },
          (Hook::ReportRegenerate, UiEvent::Press) => {
             let cid = REPORT_MODAL.with_borrow_mut(|slot| slot.take().and_then(|st| st.channel_id));
