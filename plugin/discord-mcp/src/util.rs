@@ -77,9 +77,35 @@ pub fn is_channel_blocked(channel_id: &str, blocked_csv: &str) -> bool {
       .any(|id| !id.is_empty() && id == cid)
 }
 
-/// Convert a Unix timestamp (seconds) to a local human-readable string using
-/// Howard Hinnant's civil calendar algorithm (no external crates required).
-pub fn format_unix_timestamp(ts: i64, style: Option<char>, local_offset_secs: i64) -> String {
+fn format_relative_time(ts: i64, now_secs: i64) -> String {
+   let diff = ts - now_secs;
+   let abs = diff.unsigned_abs();
+   let (n, unit) = if abs < 45 {
+      return if diff >= 0 { "in a few seconds".into() } else { "just now".into() };
+   } else if abs < 3_600 {
+      (abs / 60, "min")
+   } else if abs < 86_400 {
+      (abs / 3_600, "h")
+   } else if abs < 86_400 * 30 {
+      (abs / 86_400, "d")
+   } else if abs < 86_400 * 365 {
+      (abs / (86_400 * 30), "mo")
+   } else {
+      (abs / (86_400 * 365), "y")
+   };
+   if diff >= 0 {
+      format!("in {n}{unit}")
+   } else {
+      format!("{n}{unit} ago")
+   }
+}
+
+/// Format a Discord Unix timestamp (`<t:ts:style>`) supporting all 7 Discord styles
+/// (`t`, `T`, `d`, `D`, `f`, `F`, `R`) using Howard Hinnant's civil calendar algorithm.
+pub fn format_unix_timestamp(ts: i64, style: Option<char>, local_offset_secs: i64, now_secs: i64) -> String {
+   if style == Some('R') && now_secs > 0 {
+      return format_relative_time(ts, now_secs);
+   }
    let adjusted = ts.saturating_add(local_offset_secs);
    let days = adjusted.div_euclid(86_400);
    let secs_of_day = adjusted.rem_euclid(86_400);
@@ -98,22 +124,30 @@ pub fn format_unix_timestamp(ts: i64, style: Option<char>, local_offset_secs: i6
    let month = if mp < 10 { mp + 3 } else { mp - 9 };
    let year = if month <= 2 { y + 1 } else { y };
 
+   const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+   const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+   let m_name = MONTHS.get((month as usize).saturating_sub(1)).copied().unwrap_or("???");
+   let w_name = WEEKDAYS[days.rem_euclid(7) as usize];
+
    match style {
       Some('t') => format!("{hour:02}:{minute:02}"),
       Some('T') => format!("{hour:02}:{minute:02}:{second:02}"),
-      Some('d') | Some('D') => format!("{year:04}-{month:02}-{day:02}"),
-      _ => format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"),
+      Some('d') => format!("{year:04}-{month:02}-{day:02}"),
+      Some('D') => format!("{day:02} {m_name} {year:04}"),
+      Some('F') => format!("{w_name}, {day:02} {m_name} {year:04} {hour:02}:{minute:02}"),
+      _ => format!("{day:02} {m_name} {year:04} {hour:02}:{minute:02}"),
    }
 }
 
-/// Resolve Discord-specific markup (`<@id>`, `<@!id>`, `<#id>`, `<@&id>`, `<t:ts:style>`,
-/// `<:emoji:id>`, `<a:emoji:id>`, `||spoiler||`) into human-readable text.
+/// Resolve all Discord-specific markup (`<@id>`, `<@!id>`, `<#id>`, `<@&id>`, `</cmd:id>`,
+/// `<id:...>`, `<t:ts:style>`, `<:emoji:id>`, `<a:emoji:id>`, `<https://...>`, `||spoiler||`).
 pub fn resolve_discord_syntax(
    input: &str,
    users: &[(String, String)],
    channels: &[(String, String)],
    roles: &[(String, String)],
    local_offset_secs: i64,
+   now_secs: i64,
 ) -> String {
    let mut out = String::with_capacity(input.len());
    let bytes = input.as_bytes();
@@ -123,7 +157,8 @@ pub fn resolve_discord_syntax(
       // ||spoiler||
       if i + 1 < bytes.len() && bytes[i] == b'|' && bytes[i + 1] == b'|' {
          if let Some(end) = input[i + 2..].find("||") {
-            out.push_str(&input[i + 2..i + 2 + end]);
+            let inner = &input[i + 2..i + 2 + end];
+            out.push_str(&resolve_discord_syntax(inner, users, channels, roles, local_offset_secs, now_secs));
             i = i + 2 + end + 2;
             continue;
          }
@@ -132,6 +167,12 @@ pub fn resolve_discord_syntax(
       if bytes[i] == b'<' {
          if let Some(close_rel) = input[i + 1..].find('>') {
             let token = &input[i + 1..i + 1 + close_rel];
+            // <https://...> or <http://...> (suppressed-embed link)
+            if (token.starts_with("https://") || token.starts_with("http://")) && !token.contains(char::is_whitespace) {
+               out.push_str(token);
+               i = i + 1 + close_rel + 1;
+               continue;
+            }
             // <t:1771185600:f> or <t:1771185600>
             if let Some(rest) = token.strip_prefix("t:") {
                let (ts_str, style) = match rest.split_once(':') {
@@ -139,7 +180,34 @@ pub fn resolve_discord_syntax(
                   None => (rest, None),
                };
                if let Ok(ts) = ts_str.parse::<i64>() {
-                  out.push_str(&format_unix_timestamp(ts, style, local_offset_secs));
+                  out.push_str(&format_unix_timestamp(ts, style, local_offset_secs, now_secs));
+                  i = i + 1 + close_rel + 1;
+                  continue;
+               }
+            }
+            // </command:id> or </group subcommand:id>
+            if let Some(rest) = token.strip_prefix('/') {
+               if let Some((cmd, id)) = rest.rsplit_once(':') {
+                  if !cmd.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                     out.push('/');
+                     out.push_str(cmd);
+                     i = i + 1 + close_rel + 1;
+                     continue;
+                  }
+               }
+            }
+            // Guild navigation mentions (<id:customize>, <id:browse>, <id:guide>, <id:linked-roles>, <id:home>)
+            if let Some(nav) = token.strip_prefix("id:") {
+               let label = match nav {
+                  "customize" => Some("#Channels & Roles"),
+                  "browse" => Some("#Browse Channels"),
+                  "guide" => Some("#Server Guide"),
+                  "linked-roles" => Some("#Linked Roles"),
+                  "home" => Some("#Home"),
+                  _ => None,
+               };
+               if let Some(l) = label {
+                  out.push_str(l);
                   i = i + 1 + close_rel + 1;
                   continue;
                }
@@ -205,30 +273,21 @@ pub fn resolve_discord_syntax(
    out
 }
 
-/// Extract `http://` and `https://` URLs from a line of text.
-pub fn extract_urls(input: &str) -> Vec<String> {
-   let mut out = Vec::new();
-   for word in input.split_whitespace() {
-      let candidate = word.trim_matches(|c: char| matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '"' | '\'' | ',' | '.' | ';'));
-      if candidate.starts_with("https://") || candidate.starts_with("http://") {
-         if !out.iter().any(|u| u == candidate) {
-            out.push(candidate.to_owned());
-         }
-      }
-   }
-   out
-}
-
-/// Collect numeric Discord user/channel IDs referenced as `<@id>`, `<@!id>`, or `<#id>`.
-pub fn collect_mention_ids(input: &str) -> (Vec<String>, Vec<String>) {
+/// Collect numeric Discord user, channel, and role IDs referenced in text.
+pub fn collect_mention_ids(input: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
    let mut user_ids = Vec::new();
    let mut channel_ids = Vec::new();
+   let mut role_ids = Vec::new();
    let mut rest = input;
    while let Some(open) = rest.find('<') {
       rest = &rest[open + 1..];
       let Some(close) = rest.find('>') else { break };
       let token = &rest[..close];
-      if let Some(id) = token.strip_prefix("@!").or_else(|| token.strip_prefix('@')) {
+      if let Some(id) = token.strip_prefix("@&") {
+         if id.len() >= 15 && id.bytes().all(|b| b.is_ascii_digit()) && !role_ids.iter().any(|r| r == id) {
+            role_ids.push(id.to_owned());
+         }
+      } else if let Some(id) = token.strip_prefix("@!").or_else(|| token.strip_prefix('@')) {
          if id.len() >= 15 && id.bytes().all(|b| b.is_ascii_digit()) && !user_ids.iter().any(|u| u == id) {
             user_ids.push(id.to_owned());
          }
@@ -239,17 +298,72 @@ pub fn collect_mention_ids(input: &str) -> (Vec<String>, Vec<String>) {
       }
       rest = &rest[close + 1..];
    }
-   (user_ids, channel_ids)
+   (user_ids, channel_ids, role_ids)
 }
 
-/// Remove inline Markdown syntax (`**bold**`, `*italic*`, `` `code` ``, `~~strike~~`,
-/// `||spoiler||`, `[label](url)`) for plain-text UI components that do not parse Markdown.
+/// Extract clickable `(label, url)` pairs from both `[label](https://...)` Markdown links
+/// and bare `http(s)://...` URLs without duplicates.
+pub fn extract_links(input: &str) -> Vec<(String, String)> {
+   let mut out: Vec<(String, String)> = Vec::new();
+   let bytes = input.as_bytes();
+   let mut i = 0;
+
+   // First pass: Markdown links [label](url)
+   while i < bytes.len() {
+      if bytes[i] == b'[' {
+         if let Some(close_br) = input[i + 1..].find("](") {
+            let label_end = i + 1 + close_br;
+            let url_start = label_end + 2;
+            if let Some(close_par) = input[url_start..].find(')') {
+               let label = strip_inline_markdown(&input[i + 1..label_end]);
+               let url = input[url_start..url_start + close_par].trim();
+               if (url.starts_with("https://") || url.starts_with("http://"))
+                  && !url.contains(char::is_whitespace)
+                  && !out.iter().any(|(_, u)| u == url)
+               {
+                  let clean_label = if label.is_empty() { url.to_owned() } else { label };
+                  out.push((clean_label, url.to_owned()));
+               }
+               i = url_start + close_par + 1;
+               continue;
+            }
+         }
+      }
+      let ch = input[i..].chars().next().unwrap();
+      i += ch.len_utf8();
+   }
+
+   // Second pass: bare http(s):// URLs
+   for word in input.split_whitespace() {
+      let candidate = word.trim_matches(|c: char| {
+         matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '"' | '\'' | ',' | '.' | ';')
+      });
+      if (candidate.starts_with("https://") || candidate.starts_with("http://"))
+         && !out.iter().any(|(_, u)| u == candidate)
+      {
+         out.push((candidate.to_owned(), candidate.to_owned()));
+      }
+   }
+   out
+}
+
+/// Remove inline Markdown syntax (`***`, `**`, `__`, `*`, `_`, `` ` ``, `~~`, `||`,
+/// backslash escapes, and `[label](url)`) for plain-text UI components.
 pub fn strip_inline_markdown(input: &str) -> String {
    let mut s = String::with_capacity(input.len());
    let bytes = input.as_bytes();
    let mut i = 0;
    while i < bytes.len() {
-      // [label](url) -> label (url)
+      // Backslash escapes (\*, \_, \~, \`, \|, \>, \#, \\, \[, \])
+      if bytes[i] == b'\\' && i + 1 < bytes.len() {
+         let next = bytes[i + 1];
+         if matches!(next, b'*' | b'_' | b'~' | b'`' | b'|' | b'>' | b'#' | b'\\' | b'[' | b']') {
+            s.push(next as char);
+            i += 2;
+            continue;
+         }
+      }
+      // [label](url) -> label (URL is rendered as a clickable button)
       if bytes[i] == b'[' {
          if let Some(close_br) = input[i + 1..].find("](") {
             let label_end = i + 1 + close_br;
@@ -259,26 +373,32 @@ pub fn strip_inline_markdown(input: &str) -> String {
                let url = &input[url_start..url_start + close_par];
                if !label.is_empty() && !url.is_empty() && !url.contains(' ') {
                   s.push_str(&strip_inline_markdown(label));
-                  if label != url {
-                     s.push_str(" (");
-                     s.push_str(url);
-                     s.push(')');
-                  }
                   i = url_start + close_par + 1;
                   continue;
                }
             }
          }
       }
-      // **bold** or __bold__ or ~~strike~~
-      if i + 1 < bytes.len()
-         && ((bytes[i] == b'*' && bytes[i + 1] == b'*')
-            || (bytes[i] == b'_' && bytes[i + 1] == b'_')
-            || (bytes[i] == b'~' && bytes[i + 1] == b'~'))
+      // ***bold italic***
+      if input[i..].starts_with("***") {
+         if let Some(end) = input[i + 3..].find("***") {
+            s.push_str(&strip_inline_markdown(&input[i + 3..i + 3 + end]));
+            i = i + 3 + end + 3;
+            continue;
+         }
+      }
+      // **bold**, __underline__, ~~strike~~, ||spoiler||, ``code``
+      if let Some(pair) = ["**", "__", "~~", "||", "``"]
+         .into_iter()
+         .find(|p| input[i..].starts_with(p))
       {
-         let delim = &input[i..i + 2];
-         if let Some(end) = input[i + 2..].find(delim) {
-            s.push_str(&strip_inline_markdown(&input[i + 2..i + 2 + end]));
+         if let Some(end) = input[i + 2..].find(pair) {
+            let inner = &input[i + 2..i + 2 + end];
+            if pair == "``" {
+               s.push_str(inner);
+            } else {
+               s.push_str(&strip_inline_markdown(inner));
+            }
             i = i + 2 + end + 2;
             continue;
          }
@@ -299,6 +419,22 @@ pub fn strip_inline_markdown(input: &str) -> String {
                s.push_str(&strip_inline_markdown(inner));
                i = i + 1 + end + 1;
                continue;
+            }
+         }
+      }
+      // _italic_ (respect word boundaries so snake_case is preserved)
+      if bytes[i] == b'_' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+         let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+         if prev_ok {
+            if let Some(end) = input[i + 1..].find('_') {
+               let close_idx = i + 1 + end;
+               let next_ok = close_idx + 1 >= bytes.len() || !bytes[close_idx + 1].is_ascii_alphanumeric();
+               let inner = &input[i + 1..close_idx];
+               if next_ok && !inner.is_empty() && !inner.ends_with(char::is_whitespace) {
+                  s.push_str(&strip_inline_markdown(inner));
+                  i = close_idx + 1;
+                  continue;
+               }
             }
          }
       }
@@ -374,8 +510,8 @@ mod tests {
    #[test]
    fn strips_inline_markdown_and_splits_bold_lead() {
       assert_eq!(
-         strip_inline_markdown("**2026-12-16:** *raw UDP* with `geyserbench` and [docs](https://example.com)"),
-         "2026-12-16: raw UDP with geyserbench and docs (https://example.com)"
+         strip_inline_markdown("***Hi*** _italic_ **bold** __under__ ~~old~~ `code` ||hid|| \\*lit\\* [Docs](https://example.com)"),
+         "Hi italic bold under old code hid *lit* Docs"
       );
       assert_eq!(strip_inline_markdown("keep_snake_case intact"), "keep_snake_case intact");
       let (lead, rest) = split_bold_lead("**2026-12-16 — Oferta:** Precio **$760**");
@@ -384,22 +520,29 @@ mod tests {
    }
 
    #[test]
-   fn resolves_discord_mentions_timestamps_emojis_and_urls() {
+   fn resolves_all_discord_entities_and_timestamps() {
       let users = vec![("276051546553188352".into(), "alice".into())];
       let channels = vec![("1335541066656649258".into(), "announcements".into())];
       let roles = vec![("999888777666555444".into(), "Admins".into())];
-      let text = "DM <@276051546553188352> in <#1335541066656649258> <@&999888777666555444> at <t:1771185600:f> <:fire:12345> ||secret||";
-      let resolved = resolve_discord_syntax(text, &users, &channels, &roles, 0);
+      let text = "DM <@276051546553188352> in <#1335541066656649258> <@&999888777666555444> </poll create:12345> <id:guide> at <t:1771185600:F> (<t:1771185600:R>) <:fire:12345> <https://example.com> ||secret||";
+      let resolved = resolve_discord_syntax(text, &users, &channels, &roles, 0, 1771185600 + 7200);
       assert!(resolved.contains("@alice"));
       assert!(resolved.contains("#announcements"));
       assert!(resolved.contains("@Admins"));
-      assert!(resolved.contains("2026-02-15 20:00"));
+      assert!(resolved.contains("/poll create"));
+      assert!(resolved.contains("#Server Guide"));
+      assert!(resolved.contains("Sun, 15 Feb 2026 20:00"));
+      assert!(resolved.contains("2h ago"));
       assert!(resolved.contains(":fire:"));
+      assert!(resolved.contains("https://example.com"));
+      assert!(!resolved.contains("<https://"));
       assert!(resolved.contains("secret"));
       assert!(!resolved.contains("<@"));
       assert!(!resolved.contains("<t:"));
 
-      let urls = extract_urls("See (https://docs.corvus-labs.io/falcon#quic).");
-      assert_eq!(urls, vec!["https://docs.corvus-labs.io/falcon#quic"]);
+      let links = extract_links("See [Falcon Docs](https://docs.corvus-labs.io/falcon#quic) and https://github.com/corvus-labs-io/");
+      assert_eq!(links.len(), 2);
+      assert_eq!(links[0], ("Falcon Docs".into(), "https://docs.corvus-labs.io/falcon#quic".into()));
+      assert_eq!(links[1], ("https://github.com/corvus-labs-io/".into(), "https://github.com/corvus-labs-io/".into()));
    }
 }
