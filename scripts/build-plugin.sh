@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUNBIRD_REPO="${SUNBIRD_REPO:-$ROOT/sunbird-repo}"
-PLUGIN_DIR="$ROOT/plugin/orca-control"
+PLUGIN_DIR="$ROOT/plugin/discord-mcp"
 SHIM_DIR="$ROOT/scripts/wasm-opt-shim-bin"
 mkdir -p "$SHIM_DIR" "$ROOT/dist"
 
@@ -32,7 +32,7 @@ cargo run --manifest-path "$SUNBIRD_REPO/Cargo.toml" -p plugin-pack -- \
   "$PLUGIN_DIR" --out "$ROOT/dist"
 
 if [ -f "$HOME/.local/share/sunbird/libphoenix.so" ]; then
-  python3 - "$ROOT/dist/orca-control.wasm" <<'PY'
+  python3 - "$ROOT/dist/discord-mcp.wasm" <<'PY'
 import pathlib, re, sys
 wasm = pathlib.Path(sys.argv[1]).read_bytes()
 host = pathlib.Path.home().joinpath(".local/share/sunbird/libphoenix.so").read_bytes()
@@ -46,8 +46,8 @@ PY
 fi
 
 if [ "${1:-}" = "--install" ]; then
-  DEST="$HOME/.local/share/discord-phoenix/sunbird/plugins/orca-control.wasm"
+  DEST="$HOME/.local/share/discord-phoenix/sunbird/plugins/discord-mcp.wasm"
   mkdir -p "$(dirname "$DEST")"
-  install -m 600 "$ROOT/dist/orca-control.wasm" "$DEST"
+  install -m 600 "$ROOT/dist/discord-mcp.wasm" "$DEST"
   echo "Installed to $DEST"
 fi

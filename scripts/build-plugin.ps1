@@ -10,17 +10,17 @@ if (-not $SunbirdRepo -or -not (Test-Path $SunbirdRepo)) {
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$pluginDir = Join-Path $repoRoot "plugin\orca-control"
+$pluginDir = Join-Path $repoRoot "plugin\discord-mcp"
 $distDir = Join-Path $repoRoot "dist"
 $manifestPath = Join-Path $SunbirdRepo "Cargo.toml"
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-Write-Host "Building orca-control WASM component..."
+Write-Host "Building discord-mcp WASM component..."
 & cargo run --manifest-path $manifestPath -p plugin-pack -- $pluginDir --out $distDir
 if ($LASTEXITCODE -ne 0) { throw "plugin-pack failed with exit code $LASTEXITCODE" }
 
-$builtWasm = Join-Path $distDir "orca-control.wasm"
+$builtWasm = Join-Path $distDir "discord-mcp.wasm"
 if (-not (Test-Path $builtWasm)) {
     throw "Could not locate built $builtWasm"
 }
@@ -29,7 +29,7 @@ if ($Install) {
     $localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $env:USERPROFILE "AppData\Local" }
     $pluginOutDir = Join-Path $localAppData "discord-phoenix\sunbird\plugins"
     New-Item -ItemType Directory -Force -Path $pluginOutDir | Out-Null
-    $dest = Join-Path $pluginOutDir "orca-control.wasm"
+    $dest = Join-Path $pluginOutDir "discord-mcp.wasm"
     Copy-Item -Force $builtWasm $dest
     Write-Host "Installed to $dest" -ForegroundColor Green
 }

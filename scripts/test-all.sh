@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-node "$ROOT/bridge/test.mjs"
+
+cd "$(dirname "$0")/../crates/discord-mcp-host"
+cargo clippy --all-targets -- -D warnings
+cargo test --verbose
+cargo build --release --locked

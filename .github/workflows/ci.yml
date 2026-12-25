@@ -7,32 +7,28 @@ on:
     branches: [main]
 
 jobs:
-  test:
+  rust-host:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node: [22]
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: ${{ matrix.node }}
+          components: clippy
 
-      - name: Run cross-platform unit tests
-        run: node --test tests/09-cross-platform.test.mjs
+      - name: Lint with clippy
+        working-directory: crates/discord-mcp-host
+        run: cargo clippy --all-targets -- -D warnings
 
-      - name: Syntax check core modules
-        shell: bash
-        run: |
-          node --check bridge/platform.mjs
-          node --check bridge/state.mjs
-          node --check bridge/server.mjs
-          node --check bridge/routes/discord.mjs
-          node --check bridge/routes/media.mjs
-          node --check bridge/routes/orca.mjs
-          node --check mcp/server.mjs
-          node --check bin/orca-discord
+      - name: Run unit and integration tests
+        working-directory: crates/discord-mcp-host
+        run: cargo test --verbose
+
+      - name: Build release binary
+        working-directory: crates/discord-mcp-host
+        run: cargo build --release --locked
