@@ -1,5 +1,26 @@
 use std::cell::RefCell;
 
+mod i18n;
+mod i18n_extra;
+mod languages;
+mod util;
+use languages::{
+   DEFAULT_LANG_CODE,
+   Language,
+   build_analyze_prompt,
+   build_explain_prompt,
+   build_summary_prompt,
+   build_translate_prompt,
+   filter_languages,
+   find_by_code,
+};
+use util::{
+   encode_base64,
+   is_loopback_url,
+   truncate_utf8,
+   url_encode,
+};
+
 use sunbird::plugin::{
    appearance,
    commands::{
@@ -20,73 +41,345 @@ use sunbird::plugin::{
    gateway,
    host,
    http,
+   settings,
    storage,
    stores,
    tweaks,
    types::{Place, Platform, Snowflake},
    ui::{
       Action,
+      Align,
+      Button,
+      ButtonStyle,
       Choice,
+      Component,
+      Decorator,
+      Dialog,
+      DialogSize,
+      Input,
+      InputStyle,
       MenuAction,
       MenuTarget,
       MessageAction,
+      Mounted,
+      Node,
+      Piece,
+      Rendered,
+      Select,
+      SelectEntry,
+      Space,
+      Stack,
+      Text,
+      TextStyle,
       add_menu_action,
       add_message_action,
+      add_message_button,
+      choose,
       copy,
       current_place,
+      decorate,
       insert_composer,
       notify,
+      open_dialog,
       open_url,
       toast,
    },
 };
+use sunbird_sdk::Decoration;
+use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
 
 const PLUGIN_VERSION: &str = "1.1.0";
 const MAX_REPLY_BYTES: usize = 1800;
 const MAX_EVENT_JSON_BYTES: usize = 65_536;
 
-#[derive(sunbird_sdk::Settings)]
+const AI_PROVIDER_OPTIONS: &[(&str, &str)] = &[
+   ("auto", "Auto (first installed)"),
+   ("antigravity", "Antigravity [CLI]"),
+   ("antigravity-desktop", "Antigravity [Desktop]"),
+   ("codex", "OpenAI Codex [CLI]"),
+   ("codex-desktop", "OpenAI Codex [Desktop]"),
+   ("claude", "Claude Code [CLI]"),
+   ("claude-desktop", "Claude [Desktop]"),
+   ("opencode", "OpenCode [CLI]"),
+   ("opencode-desktop", "OpenCode [Desktop]"),
+   ("gemini", "Gemini [CLI]"),
+   ("ollama", "Ollama [CLI]"),
+   ("ollama-desktop", "Ollama [Desktop]"),
+   ("orca", "Orca [CLI]"),
+   ("orca-desktop", "Orca [Desktop]"),
+   ("t3", "T3 Code [Desktop]"),
+   ("cursor-cli", "Cursor Agent [CLI]"),
+   ("cursor", "Cursor [Desktop]"),
+   ("windsurf", "Windsurf [Desktop]"),
+   ("vscode", "VS Code [Desktop]"),
+   ("custom", "Custom executable / .exe / script"),
+];
+
+const EXEC_MODE_OPTIONS: &[(&str, &str)] = &[
+   ("auto", "Auto"),
+   ("cli", "CLI (prompt as argument)"),
+   ("stdin", "Stdin (prompt on stdin)"),
+   ("desktop", "Desktop app (launch detached)"),
+];
+
 struct Options {
-   #[setting(
-      key = "bridge_url",
-      title = "Orca Bridge URL",
-      description = "Local HTTP bridge URL (loopback only)",
-      default = "http://127.0.0.1:7842"
-   )]
-   bridge_url: String,
+   bridge_url:           String,
+   bridge_token:         String,
+   ai_provider:          String,
+   ai_model:             String,
+   ai_custom_bin:        String,
+   ai_custom_args:       String,
+   ai_exec_mode:         String,
+   target_language:      String,
+   show_hover_translate: bool,
+   show_hover_summarize: bool,
+   show_hover_ask_ai:    bool,
+   forward_events:       bool,
+   forward_presence:     bool,
+}
 
-   #[setting(
-      key = "bridge_token",
-      title = "Bridge Token",
-      description = "Bearer token from ~/.config/sunbird-orca/bridge.token",
-      default = "",
-      secret
-   )]
-   bridge_token: String,
+impl Options {
+   fn get_text(key: &str, default: &str) -> String {
+      match settings::get(key) {
+         settings::Value::Text(s) => s,
+         _ => default.to_owned(),
+      }
+   }
 
-   #[setting(
-      key = "default_agent",
-      title = "Default Agent",
-      description = "Default Orca agent ID (e.g. antigravity, codex, opencode)",
-      default = "antigravity"
-   )]
-   default_agent: String,
+   fn get_switch(key: &str, default: bool) -> bool {
+      match settings::get(key) {
+         settings::Value::Switch(b) => b,
+         _ => default,
+      }
+   }
 
-   #[setting(
-      key = "forward_events",
-      title = "Forward Gateway Events",
-      description = "Stream live Discord Gateway events to the local Orca bridge",
-      default = true
-   )]
-   forward_events: bool,
+   fn get_stored_str(key: &str, fallback: &str) -> String {
+      storage::get(key)
+         .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+         .unwrap_or_else(|| fallback.to_owned())
+   }
 
-   #[setting(
-      key = "forward_presence",
-      title = "Forward Presence Updates",
-      description = "Include lightweight PRESENCE_UPDATE events in the bridge stream",
-      default = true
-   )]
-   forward_presence: bool,
+   fn load() -> Self {
+      let target = Self::get_text("target_language", DEFAULT_LANG_CODE);
+      let valid_target = if find_by_code(&target).is_some() {
+         target
+      } else {
+         DEFAULT_LANG_CODE.to_owned()
+      };
+      let ai_custom_bin = Self::get_stored_str("ai_custom_bin", &Self::get_text("ai_custom_bin", ""));
+      let ai_custom_args = Self::get_stored_str("ai_custom_args", &Self::get_text("ai_custom_args", ""));
+      let ai_exec_mode = Self::get_stored_str("ai_exec_mode", &Self::get_text("ai_exec_mode", "auto"));
+
+      Self {
+         bridge_url:           Self::get_text("bridge_url", "http://127.0.0.1:7842"),
+         bridge_token:         Self::get_text("bridge_token", ""),
+         ai_provider:          Self::get_text("ai_provider", "auto"),
+         ai_model:             Self::get_text("ai_model", ""),
+         ai_custom_bin,
+         ai_custom_args,
+         ai_exec_mode,
+         target_language:      valid_target,
+         show_hover_translate: Self::get_switch("show_hover_translate", true),
+         show_hover_summarize: Self::get_switch("show_hover_summarize", true),
+         show_hover_ask_ai:    Self::get_switch("show_hover_ask_ai", true),
+         forward_events:       Self::get_switch("forward_events", true),
+         forward_presence:     true,
+      }
+   }
+
+   fn orca_agent_id(&self) -> &'static str {
+      match self.ai_provider.as_str() {
+         "codex" | "codex-desktop" => "codex",
+         "claude" | "claude-desktop" => "claude",
+         "opencode" | "opencode-desktop" => "opencode",
+         _ => "antigravity",
+      }
+   }
+}
+
+fn active_language() -> &'static Language {
+   let code = load_last_target_lang();
+   find_by_code(&code)
+      .or_else(|| find_by_code(DEFAULT_LANG_CODE))
+      .unwrap()
+}
+
+fn t() -> &'static i18n::UiStrings {
+   i18n::strings(active_language().code)
+}
+
+fn define_settings_page() {
+   let ui = t();
+   let provider_choices: Vec<settings::Choice> = AI_PROVIDER_OPTIONS
+      .iter()
+      .map(|(v, l)| {
+         let label = match *v {
+            "auto" => ui.provider_auto,
+            "custom" => ui.provider_custom,
+            _ => *l,
+         };
+         settings::Choice {
+            value: (*v).to_owned(),
+            label: label.to_owned(),
+         }
+      })
+      .collect();
+
+   let lang_choices: Vec<settings::Choice> = languages::LIVING_LANGUAGES
+      .iter()
+      .map(|l| settings::Choice {
+         value: l.code.to_owned(),
+         label: l.display_label(),
+      })
+      .collect();
+
+   let fields = vec![
+      settings::Field {
+         key: "ai_provider".into(),
+         title: ui.s_ai_provider_title.into(),
+         description: Some(ui.s_ai_provider_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Select(settings::Select {
+            options: provider_choices,
+            default: "auto".into(),
+         })),
+      },
+      settings::Field {
+         key: "ai_model".into(),
+         title: ui.s_model_title.into(),
+         description: Some(ui.s_model_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Text(String::new())),
+      },
+      settings::Field {
+         key: "target_language".into(),
+         title: ui.s_lang_title.into(),
+         description: Some(ui.s_lang_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Select(settings::Select {
+            options: lang_choices,
+            default: DEFAULT_LANG_CODE.into(),
+         })),
+      },
+      settings::Field {
+         key: "search_language_btn".into(),
+         title: ui.s_search_lang_title.into(),
+         description: Some(ui.s_search_lang_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
+      },
+      settings::Field {
+         key: "show_hover_translate".into(),
+         title: ui.s_show_translate_title.into(),
+         description: Some(ui.s_show_translate_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Switch(settings::SwitchSpec {
+            default: true,
+            holds: None,
+         })),
+      },
+      settings::Field {
+         key: "show_hover_summarize".into(),
+         title: ui.s_show_summarize_title.into(),
+         description: Some(ui.s_show_summarize_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Switch(settings::SwitchSpec {
+            default: true,
+            holds: None,
+         })),
+      },
+      settings::Field {
+         key: "show_hover_ask_ai".into(),
+         title: ui.s_show_ask_ai_title.into(),
+         description: Some(ui.s_show_ask_ai_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Switch(settings::SwitchSpec {
+            default: true,
+            holds: None,
+         })),
+      },
+      settings::Field {
+         key: "custom_tool_btn".into(),
+         title: ui.s_custom_exec_title.into(),
+         description: Some(ui.s_custom_exec_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
+      },
+      settings::Field {
+         key: "bridge_token".into(),
+         title: ui.s_bridge_token_title.into(),
+         description: Some(ui.s_bridge_token_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Secret(String::new())),
+      },
+      settings::Field {
+         key: "bridge_url".into(),
+         title: ui.s_bridge_url_title.into(),
+         description: Some(ui.s_bridge_url_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Text("http://127.0.0.1:7842".into())),
+      },
+      settings::Field {
+         key: "forward_events".into(),
+         title: ui.s_gateway_sync_title.into(),
+         description: Some(ui.s_gateway_sync_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Switch(settings::SwitchSpec {
+            default: true,
+            holds: None,
+         })),
+      },
+   ];
+   settings::define_page(&fields);
+}
+
+fn register_ui_actions() -> Vec<Action> {
+   let ui = t();
+   let mut actions = Vec::new();
+   let msg_action = MessageAction {
+      row: simple_choice("Orca"),
+      priority: 0,
+      conditional: false,
+      children: vec![
+         simple_choice(ui.menu_send_inbox),
+         simple_choice(ui.menu_ask_active_agent),
+         simple_choice(ui.menu_copy_json),
+      ],
+   };
+   if let Ok(a) = add_message_action(Hook::MsgAction.into(), &msg_action) {
+      actions.push(a);
+   }
+
+   for (hook, label) in [
+      (Hook::TranslateButton, ui.btn_translate),
+      (Hook::SummarizeButton, ui.btn_summarize),
+      (Hook::AiButton, ui.btn_ask_ai),
+   ] {
+      let btn = MessageAction {
+         row: simple_choice(label),
+         priority: 0,
+         conditional: true,
+         children: vec![],
+      };
+      if let Ok(a) = add_message_button(hook.into(), &btn) {
+         actions.push(a);
+      }
+   }
+
+   for (hook, target, label) in [
+      (Hook::UserMenu, MenuTarget::User, ui.menu_send_user),
+      (Hook::ChannelMenu, MenuTarget::Channel, ui.menu_send_channel),
+      (Hook::GuildMenu, MenuTarget::Guild, ui.menu_send_guild),
+   ] {
+      let ma = MenuAction {
+         row: simple_choice(label),
+         priority: 0,
+         conditional: false,
+         children: vec![],
+      };
+      if let Ok(a) = add_menu_action(hook.into(), target, &ma) {
+         actions.push(a);
+      }
+   }
+   actions
+}
+
+fn apply_language_globally() {
+   define_settings_page();
+   HELD.with(|h| {
+      if let Some(held) = h.borrow_mut().as_mut() {
+         held._actions = register_ui_actions();
+      }
+   });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +393,21 @@ enum Hook {
    UserMenu = 6,
    ChannelMenu = 7,
    GuildMenu = 8,
+   AiButton = 9,
+   NoteDecorate = 10,
+   SummarizeButton = 11,
+   TranslateButton = 12,
+   TranslateDialog = 13,
+   TranslateSearch = 14,
+   TranslateSelect = 15,
+   TranslateConfirm = 16,
+   TranslateCancel = 17,
+   CustomDialog = 18,
+   CustomBinInput = 19,
+   CustomArgsInput = 20,
+   CustomModeSelect = 21,
+   CustomSave = 22,
+   CustomCancel = 23,
 }
 
 impl From<Hook> for u32 {
@@ -120,6 +428,21 @@ impl TryFrom<u32> for Hook {
          6 => Ok(Hook::UserMenu),
          7 => Ok(Hook::ChannelMenu),
          8 => Ok(Hook::GuildMenu),
+         9 => Ok(Hook::AiButton),
+         10 => Ok(Hook::NoteDecorate),
+         11 => Ok(Hook::SummarizeButton),
+         12 => Ok(Hook::TranslateButton),
+         13 => Ok(Hook::TranslateDialog),
+         14 => Ok(Hook::TranslateSearch),
+         15 => Ok(Hook::TranslateSelect),
+         16 => Ok(Hook::TranslateConfirm),
+         17 => Ok(Hook::TranslateCancel),
+         18 => Ok(Hook::CustomDialog),
+         19 => Ok(Hook::CustomBinInput),
+         20 => Ok(Hook::CustomArgsInput),
+         21 => Ok(Hook::CustomModeSelect),
+         22 => Ok(Hook::CustomSave),
+         23 => Ok(Hook::CustomCancel),
          _ => Err(()),
       }
    }
@@ -135,9 +458,391 @@ struct Held {
    tweaks: Vec<(String, tweaks::Held)>,
 }
 
+struct TranslateModalState {
+   _mounted:    Mounted,
+   select_node: Node,
+   count_node:  Node,
+   selected:    String,
+}
+
+struct CustomModalState {
+   _mounted: Mounted,
+   bin:      String,
+   args:     String,
+   mode:     String,
+}
+
+const MAX_NOTES: usize = 120;
+
 thread_local! {
    static ACTIVE_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
+   static NOTES: RefCell<Vec<(Snowflake, String)>> = const { RefCell::new(Vec::new()) };
+   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static TRANSLATE_MODAL: RefCell<Option<TranslateModalState>> = const { RefCell::new(None) };
+   static CUSTOM_MODAL: RefCell<Option<CustomModalState>> = const { RefCell::new(None) };
+}
+
+fn load_last_target_lang() -> String {
+   let from_settings = Options::load().target_language;
+   if find_by_code(&from_settings).is_some() {
+      return from_settings;
+   }
+   storage::get("last_target_lang")
+      .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+      .map(|s| s.trim().to_owned())
+      .filter(|c| find_by_code(c).is_some())
+      .unwrap_or_else(|| DEFAULT_LANG_CODE.to_owned())
+}
+
+fn save_last_target_lang(code: &str) {
+   let _ = settings::set("target_language", &settings::Value::Text(code.to_owned()));
+   if let Ok(json) = serde_json::to_string(code) {
+      let _ = storage::set("last_target_lang", &json);
+   }
+}
+
+fn open_language_picker_dialog() {
+   let ui = t();
+   let current_code = load_last_target_lang();
+   let (entries, selected) = build_select_entries("", &current_code);
+
+   let Ok(root) = Node::create(
+      Hook::TranslateDialog.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(search_node) = Node::create(
+      Hook::TranslateSearch.into(),
+      &Component::Input(Input {
+         initial: String::new(),
+         placeholder: ui.modal_lang_search_ph.to_owned(),
+         style: InputStyle::Search,
+         multiline: false,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(select_node) = Node::create_select(
+      Hook::TranslateSelect.into(),
+      &Select {
+         entries,
+         selected: Some(selected.clone()),
+      },
+   ) else {
+      return;
+   };
+   let Ok(count_node) = Node::create(
+      Hook::TranslateDialog.into(),
+      &Component::Text(Text {
+         value: format!(
+            "{} {}",
+            languages::LIVING_LANGUAGES.len(),
+            ui.modal_lang_count_suffix
+         ),
+         style: TextStyle::Muted,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   root.insert(&search_node, None);
+   root.insert(&select_node, None);
+   root.insert(&count_node, None);
+
+   let Ok(footer) = Node::create(
+      Hook::TranslateDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(cancel_btn) = Node::create(
+      Hook::TranslateCancel.into(),
+      &Component::Button(Button {
+         label: ui.btn_cancel.to_owned(),
+         icon: None,
+         style: ButtonStyle::Secondary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&cancel_btn, None);
+   }
+   if let Ok(ok_btn) = Node::create(
+      Hook::TranslateConfirm.into(),
+      &Component::Button(Button {
+         label: ui.btn_save_lang.to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&ok_btn, None);
+   }
+
+   if let Ok(mounted) = open_dialog(
+      &Dialog {
+         title: ui.modal_lang_settings_title.to_owned(),
+         subtitle: Some(ui.modal_lang_settings_sub.to_owned()),
+         size: DialogSize::Medium,
+      },
+      &root,
+      Some(&footer),
+   ) {
+      TRANSLATE_MODAL.with_borrow_mut(|slot| {
+         *slot = Some(TranslateModalState {
+            _mounted: mounted,
+            select_node,
+            count_node,
+            selected,
+         });
+      });
+   }
+}
+
+fn open_custom_tool_dialog() {
+   let ui = t();
+   let opts = Options::load();
+   let Ok(root) = Node::create(
+      Hook::CustomDialog.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(bin_label) = Node::create(
+      Hook::CustomDialog.into(),
+      &Component::Text(Text {
+         value: ui.modal_custom_bin_label.to_owned(),
+         style: TextStyle::Label,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(bin_input) = Node::create(
+      Hook::CustomBinInput.into(),
+      &Component::Input(Input {
+         initial: opts.ai_custom_bin.clone(),
+         placeholder: "/usr/local/bin/my-ai or C:\\tools\\ai.exe".to_owned(),
+         style: InputStyle::Plain,
+         multiline: false,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(args_label) = Node::create(
+      Hook::CustomDialog.into(),
+      &Component::Text(Text {
+         value: ui.modal_custom_args_label.to_owned(),
+         style: TextStyle::Label,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(args_input) = Node::create(
+      Hook::CustomArgsInput.into(),
+      &Component::Input(Input {
+         initial: opts.ai_custom_args.clone(),
+         placeholder: "--print \"{prompt}\"".to_owned(),
+         style: InputStyle::Plain,
+         multiline: false,
+      }),
+   ) else {
+      return;
+   };
+   let Ok(mode_label) = Node::create(
+      Hook::CustomDialog.into(),
+      &Component::Text(Text {
+         value: ui.modal_custom_mode_label.to_owned(),
+         style: TextStyle::Label,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   let mode_entries: Vec<SelectEntry> = EXEC_MODE_OPTIONS
+      .iter()
+      .map(|(v, _)| {
+         let label = match *v {
+            "cli" => ui.exec_cli,
+            "stdin" => ui.exec_stdin,
+            "desktop" => ui.exec_desktop,
+            _ => ui.exec_auto,
+         };
+         SelectEntry {
+            value: (*v).to_owned(),
+            label: label.to_owned(),
+         }
+      })
+      .collect();
+   let Ok(mode_select) = Node::create_select(
+      Hook::CustomModeSelect.into(),
+      &Select {
+         entries: mode_entries,
+         selected: Some(opts.ai_exec_mode.clone()),
+      },
+   ) else {
+      return;
+   };
+
+   root.insert(&bin_label, None);
+   root.insert(&bin_input, None);
+   root.insert(&args_label, None);
+   root.insert(&args_input, None);
+   root.insert(&mode_label, None);
+   root.insert(&mode_select, None);
+
+   let Ok(footer) = Node::create(
+      Hook::CustomDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(cancel_btn) = Node::create(
+      Hook::CustomCancel.into(),
+      &Component::Button(Button {
+         label: ui.btn_cancel.to_owned(),
+         icon: None,
+         style: ButtonStyle::Secondary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&cancel_btn, None);
+   }
+   if let Ok(save_btn) = Node::create(
+      Hook::CustomSave.into(),
+      &Component::Button(Button {
+         label: ui.btn_save.to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&save_btn, None);
+   }
+
+   if let Ok(mounted) = open_dialog(
+      &Dialog {
+         title: ui.modal_custom_title.to_owned(),
+         subtitle: Some(ui.modal_custom_sub.to_owned()),
+         size: DialogSize::Medium,
+      },
+      &root,
+      Some(&footer),
+   ) {
+      CUSTOM_MODAL.with_borrow_mut(|slot| {
+         *slot = Some(CustomModalState {
+            _mounted: mounted,
+            bin: opts.ai_custom_bin,
+            args: opts.ai_custom_args,
+            mode: opts.ai_exec_mode,
+         });
+      });
+   }
+}
+
+fn build_select_entries(query: &str, selected: &str) -> (Vec<SelectEntry>, String) {
+   let matches = filter_languages(query);
+   let mut entries: Vec<SelectEntry> = matches
+      .iter()
+      .map(|l| SelectEntry {
+         value: l.code.to_owned(),
+         label: l.display_label(),
+      })
+      .collect();
+   let effective_selected = if entries.iter().any(|e| e.value == selected) {
+      selected.to_owned()
+   } else if let Some(first) = entries.first() {
+      first.value.clone()
+   } else {
+      entries.push(SelectEntry {
+         value: selected.to_owned(),
+         label: find_by_code(selected)
+            .map(|l| l.display_label())
+            .unwrap_or_else(|| "Spanish - Español (es)".to_owned()),
+      });
+      selected.to_owned()
+   };
+   (entries, effective_selected)
+}
+
+async fn submit_ai_task(
+   mid: Snowflake,
+   channel: Option<String>,
+   guild: Option<String>,
+   author: Option<String>,
+   content: String,
+   prompt: String,
+   label_suffix: &str,
+   pending_msg: &str,
+) {
+   let opts = Options::load();
+   let task = serde_json::json!({
+      "message_id": mid.to_string(),
+      "channel_id": channel,
+      "guild_id": guild,
+      "author_id": author,
+      "original_content": content,
+      "prompt": prompt,
+      "label_suffix": label_suffix,
+      "provider": opts.ai_provider.trim(),
+      "default_model": opts.ai_model.trim(),
+      "custom_bin": opts.ai_custom_bin.trim(),
+      "custom_args": opts.ai_custom_args,
+      "exec_mode": opts.ai_exec_mode.trim(),
+   });
+   match bridge_request(http::Method::Post, "/discord/ai-tasks", Some(&task.to_string())).await {
+      Ok(_) => {
+         set_note(mid, format!("> *⏳ {pending_msg}*"));
+         toast(pending_msg);
+      },
+      Err(e) => toast(truncate_utf8(&format!("{} {e}", t().err_ai_bridge), 120)),
+   }
+}
+
+fn set_note(id: Snowflake, text: String) {
+   NOTES.with_borrow_mut(|notes| {
+      notes.retain(|(k, _)| *k != id);
+      notes.push((id, text));
+      if notes.len() > MAX_NOTES {
+         notes.remove(0);
+      }
+   });
+   DECORATOR.with_borrow(|d| {
+      if let Some(dec) = d.as_ref() {
+         dec.invalidate(Some(id));
+      }
+   });
+}
+
+fn clear_note(id: Snowflake) {
+   NOTES.with_borrow_mut(|notes| notes.retain(|(k, _)| *k != id));
+   DECORATOR.with_borrow(|d| {
+      if let Some(dec) = d.as_ref() {
+         dec.invalidate(Some(id));
+      }
+   });
 }
 
 fn opt_text(name: &str, description: &str, required: bool) -> CommandOption {
@@ -156,57 +861,10 @@ fn opt_text(name: &str, description: &str, required: bool) -> CommandOption {
    }
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-   if s.len() <= max_bytes {
-      return s;
-   }
-   let mut end = max_bytes;
-   while end > 0 && !s.is_char_boundary(end) {
-      end -= 1;
-   }
-   &s[..end]
-}
-
 fn format_code_reply(title: &str, lang: &str, body: &str) -> Outcome {
    let trimmed = truncate_utf8(body, MAX_REPLY_BYTES);
    let suffix = if body.len() > trimmed.len() { "\n…(truncated)" } else { "" };
    Outcome::Reply(format!("**{title}**\n```{lang}\n{trimmed}{suffix}\n```"))
-}
-
-fn url_encode(input: &str) -> String {
-   let mut out = String::with_capacity(input.len() * 3 / 2);
-   for b in input.bytes() {
-      match b {
-         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-         b' ' => out.push_str("%20"),
-         _ => out.push_str(&format!("%{b:02X}")),
-      }
-   }
-   out
-}
-
-fn encode_base64(input: &[u8]) -> String {
-   const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-   let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-   for chunk in input.chunks(3) {
-      let b0 = chunk[0] as u32;
-      let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-      let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-      let n = (b0 << 16) | (b1 << 8) | b2;
-      out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-      out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-      if chunk.len() > 1 {
-         out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-      } else {
-         out.push('=');
-      }
-      if chunk.len() > 2 {
-         out.push(TABLE[(n & 0x3f) as usize] as char);
-      } else {
-         out.push('=');
-      }
-   }
-   out
 }
 
 fn simple_choice(label: &str) -> Choice {
@@ -238,15 +896,16 @@ fn is_full_json_event(name: &str) -> bool {
 
 #[sunbird_sdk::plugin(
    tags: Hook,
-   settings: Options,
    grants: [http, discord_read, discord_write, gateway],
-   description: "Bidirectional Discord Phoenix <-> Orca AI control center with Gateway streaming, SQL cache, and native UI",
+   description: "MCP, CLI, and inline AI integration for Discord Phoenix.",
    version: "1.1.0",
    author: "estereg",
+   min_sunbird: "2026.12.19.2012",
    enabled: true,
 )]
 impl Plugin for OrcaControl {
    async fn init() -> Result<(), String> {
+      define_settings_page();
       if let Some(saved) = load_active_session() {
          ACTIVE_SESSION.with(|s| *s.borrow_mut() = Some(saved));
       }
@@ -433,35 +1092,10 @@ impl Plugin for OrcaControl {
          }
       }
 
-      let mut actions = Vec::new();
-      let msg_action = MessageAction {
-         row: simple_choice("Orca"),
-         priority: 0,
-         conditional: false,
-         children: vec![
-            simple_choice("Send to Orca Inbox"),
-            simple_choice("Ask Active Orca Agent"),
-            simple_choice("Copy Message JSON"),
-         ],
-      };
-      if let Ok(a) = add_message_action(Hook::MsgAction.into(), &msg_action) {
-         actions.push(a);
-      }
+      let actions = register_ui_actions();
 
-      for (hook, target, label) in [
-         (Hook::UserMenu, MenuTarget::User, "Orca: Send User to Inbox"),
-         (Hook::ChannelMenu, MenuTarget::Channel, "Orca: Send Channel to Inbox"),
-         (Hook::GuildMenu, MenuTarget::Guild, "Orca: Send Server to Inbox"),
-      ] {
-         let ma = MenuAction {
-            row: simple_choice(label),
-            priority: 0,
-            conditional: false,
-            children: vec![],
-         };
-         if let Ok(a) = add_menu_action(hook.into(), target, &ma) {
-            actions.push(a);
-         }
+      if let Ok(dec) = decorate(Hook::NoteDecorate.into(), Decoration::MessageContentMarkup.name(), 0) {
+         DECORATOR.with_borrow_mut(|slot| *slot = Some(dec));
       }
 
       HELD.with(|h| {
@@ -537,12 +1171,226 @@ impl Plugin for OrcaControl {
       let _ = bridge_request(http::Method::Post, "/discord/events", Some(&ev.to_string())).await;
    }
 
-   async fn message_action(_tag: Hook, child: Option<u32>, message: &Message) {
-      let id = message.id().map(|s| s.to_string());
+   fn action_visible(tag: Hook, message: &Message) -> bool {
+      if matches!(tag, Hook::AiButton | Hook::SummarizeButton | Hook::TranslateButton) {
+         let opts = Options::load();
+         let enabled = match tag {
+            Hook::TranslateButton => opts.show_hover_translate,
+            Hook::SummarizeButton => opts.show_hover_summarize,
+            Hook::AiButton => opts.show_hover_ask_ai,
+            _ => true,
+         };
+         if !enabled {
+            return false;
+         }
+         let has_text = message.content().is_some_and(|c| !c.trim().is_empty());
+         if !has_text {
+            return false;
+         }
+         let author_id = message.author().and_then(|u| u.id());
+         let me = host::current_user();
+         return match (author_id, me) {
+            (Some(a), Some(m)) => a != m,
+            _ => true,
+         };
+      }
+      true
+   }
+
+   async fn setting_changed(key: String, value: settings::Value) {
+      if key == "target_language" {
+         if let settings::Value::Text(code) = value {
+            if let Some(lang) = find_by_code(code.trim()) {
+               if let Ok(json) = serde_json::to_string(lang.code) {
+                  let _ = storage::set("last_target_lang", &json);
+               }
+               apply_language_globally();
+               toast(&format!("{} {}", t().toast_lang_updated, lang.display_label()));
+            }
+         }
+      }
+   }
+
+   async fn setting_pressed(key: String) {
+      match key.as_str() {
+         "search_language_btn" => open_language_picker_dialog(),
+         "custom_tool_btn" => open_custom_tool_dialog(),
+         _ => {},
+      }
+   }
+
+   async fn ui_event(tag: Hook, event: UiEvent, _place: Place) {
+      match (tag, event) {
+         (Hook::TranslateDialog, UiEvent::Dismissed) | (Hook::TranslateCancel, UiEvent::Press) => {
+            TRANSLATE_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::TranslateSearch, UiEvent::Input(query)) => {
+            TRANSLATE_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  let (entries, effective) = build_select_entries(&query, &st.selected);
+                  let count = filter_languages(&query).len();
+                  st.selected = effective.clone();
+                  let _ = st.select_node.update_select(&Select {
+                     entries,
+                     selected: Some(effective),
+                  });
+                  let ui = t();
+                  let _ = st.count_node.update(&Component::Text(Text {
+                     value: if count == 0 {
+                        ui.modal_lang_no_matches.to_owned()
+                     } else {
+                        format!("{count} {}", ui.modal_lang_count_suffix)
+                     },
+                     style: TextStyle::Muted,
+                     color: None,
+                  }));
+               }
+            });
+         },
+         (Hook::TranslateSelect, UiEvent::Input(code)) => {
+            TRANSLATE_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.selected = code;
+               }
+            });
+         },
+         (Hook::TranslateConfirm, UiEvent::Press) => {
+            let taken = TRANSLATE_MODAL.with_borrow_mut(|slot| slot.take());
+            if let Some(st) = taken {
+               let lang = find_by_code(&st.selected)
+                  .or_else(|| find_by_code(DEFAULT_LANG_CODE))
+                  .unwrap();
+               save_last_target_lang(lang.code);
+               apply_language_globally();
+               toast(&format!("{} {}", t().toast_lang_updated, lang.display_label()));
+            }
+         },
+         (Hook::CustomDialog, UiEvent::Dismissed) | (Hook::CustomCancel, UiEvent::Press) => {
+            CUSTOM_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::CustomBinInput, UiEvent::Input(val)) => {
+            CUSTOM_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.bin = val;
+               }
+            });
+         },
+         (Hook::CustomArgsInput, UiEvent::Input(val)) => {
+            CUSTOM_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.args = val;
+               }
+            });
+         },
+         (Hook::CustomModeSelect, UiEvent::Input(val)) => {
+            CUSTOM_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.mode = val;
+               }
+            });
+         },
+         (Hook::CustomSave, UiEvent::Press) => {
+            let taken = CUSTOM_MODAL.with_borrow_mut(|slot| slot.take());
+            if let Some(st) = taken {
+               if let Ok(j) = serde_json::to_string(st.bin.trim()) {
+                  let _ = storage::set("ai_custom_bin", &j);
+               }
+               if let Ok(j) = serde_json::to_string(&st.args) {
+                  let _ = storage::set("ai_custom_args", &j);
+               }
+               if let Ok(j) = serde_json::to_string(st.mode.trim()) {
+                  let _ = storage::set("ai_exec_mode", &j);
+               }
+               toast(t().toast_custom_saved);
+            }
+         },
+         _ => {},
+      }
+   }
+
+   fn render(_tag: Hook, id: Snowflake) -> Option<Rendered> {
+      NOTES.with_borrow(|notes| {
+         notes.iter().find(|(k, _)| *k == id).map(|(_, text)| Rendered {
+            pieces: vec![Piece {
+               text: text.clone(),
+               color: None,
+               icons: vec![],
+            }],
+            tint: None,
+         })
+      })
+   }
+
+   async fn message_action(tag: Hook, child: Option<u32>, message: &Message) {
+      let id_num = message.id();
+      let id = id_num.map(|s| s.to_string());
       let channel = message.channel().map(|s| s.to_string());
       let guild = message.guild().map(|s| s.to_string());
       let author = message.author().and_then(|u| u.id().map(|s| s.to_string()));
       let content = message.content().unwrap_or_default();
+
+      let ui = t();
+      let lang = active_language();
+
+      if tag == Hook::SummarizeButton {
+         let Some(mid) = id_num else {
+            return;
+         };
+         let prompt = build_summary_prompt(&content, lang);
+         submit_ai_task(mid, channel, guild, author, content, prompt, ui.label_summary, ui.pending_summarizing).await;
+         return;
+      }
+
+      if tag == Hook::TranslateButton {
+         let Some(mid) = id_num else {
+            return;
+         };
+         let prompt = build_translate_prompt(lang);
+         submit_ai_task(
+            mid,
+            channel,
+            guild,
+            author,
+            content,
+            prompt,
+            &format!("{} ({})", ui.label_translation, lang.native),
+            &format!("{} {}...", ui.pending_translating, lang.native),
+         )
+         .await;
+         return;
+      }
+
+      if tag == Hook::AiButton {
+         let Some(mid) = id_num else {
+            return;
+         };
+         let picked = choose(
+            Some(ui.ask_title.into()),
+            Some(ui.ask_sub.into()),
+            vec![
+               simple_choice(&format!("{} {}", ui.ask_opt_translate_prefix, lang.native)),
+               simple_choice(ui.ask_opt_summarize),
+               simple_choice(ui.ask_opt_explain),
+               simple_choice(ui.ask_opt_queue),
+            ],
+         )
+         .await;
+         let Some(idx) = picked else {
+            return;
+         };
+         let (prompt, suffix, pending) = match idx {
+            0 => (
+               build_translate_prompt(lang),
+               format!("{} ({})", ui.label_translation, lang.native),
+               format!("{} {}...", ui.pending_translating, lang.native),
+            ),
+            1 => (build_summary_prompt(&content, lang), ui.label_summary.to_owned(), ui.pending_summarizing.to_owned()),
+            2 => (build_explain_prompt(lang), ui.label_explanation.to_owned(), ui.pending_explaining.to_owned()),
+            _ => (build_analyze_prompt(lang), "AI".to_owned(), ui.pending_sent_ai.to_owned()),
+         };
+         submit_ai_task(mid, channel, guild, author, content, prompt, &suffix, &pending).await;
+         return;
+      }
       let payload = serde_json::json!({
          "kind": "message",
          "id": id,
@@ -556,7 +1404,7 @@ impl Plugin for OrcaControl {
          Some(2) => {
             if let Ok(pretty) = serde_json::to_string_pretty(&payload) {
                copy(&pretty);
-               toast("Copied message JSON");
+               toast(ui.toast_copied_json);
             }
          },
          Some(1) => {
@@ -566,19 +1414,19 @@ impl Plugin for OrcaControl {
             );
             let active = ACTIVE_SESSION.with(|s| s.borrow().clone());
             let opts = Options::load();
-            let req = serde_json::json!({ "prompt": prompt, "agent": opts.default_agent });
+            let req = serde_json::json!({ "prompt": prompt, "agent": opts.orca_agent_id() });
             let res = match active {
                Some(sid) => bridge_request(http::Method::Post, &format!("/sessions/{sid}/send"), Some(&req.to_string())).await,
                None => bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await,
             };
             match res {
-               Ok(_) => toast("Sent message to Orca"),
-               Err(e) => toast(truncate_utf8(&format!("Orca error: {e}"), 120)),
+               Ok(_) => toast(ui.toast_sent_orca),
+               Err(e) => toast(truncate_utf8(&format!("{} {e}", ui.err_orca), 120)),
             }
          },
          _ => match bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await {
-            Ok(_) => toast("Saved message to Orca inbox"),
-            Err(e) => toast(truncate_utf8(&format!("Orca error: {e}"), 120)),
+            Ok(_) => toast(ui.toast_saved_inbox),
+            Err(e) => toast(truncate_utf8(&format!("{} {e}", ui.err_orca), 120)),
          },
       }
    }
@@ -590,9 +1438,10 @@ impl Plugin for OrcaControl {
          MenuTarget::Guild => "guild",
       };
       let payload = serde_json::json!({ "kind": kind, "id": id.to_string() });
+      let ui = t();
       match bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await {
-         Ok(_) => toast(&format!("Sent {kind} {id} to Orca inbox")),
-         Err(e) => toast(truncate_utf8(&format!("Orca error: {e}"), 120)),
+         Ok(_) => toast(&format!("{} ({kind} {id})", ui.toast_saved_inbox)),
+         Err(e) => toast(truncate_utf8(&format!("{} {e}", ui.err_orca), 120)),
       }
    }
 
@@ -608,8 +1457,8 @@ impl Plugin for OrcaControl {
 
 async fn bridge_request(method: http::Method, path: &str, body: Option<&str>) -> Result<String, String> {
    let opts = Options::load();
-   let base = opts.bridge_url.trim_end_matches('/');
-   if !(base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")) {
+   let base = opts.bridge_url.trim().trim_end_matches('/');
+   if !is_loopback_url(base) {
       return Err("Bridge URL must be loopback (127.0.0.1 or localhost)".into());
    }
    let url = format!("{base}{path}");
@@ -707,7 +1556,7 @@ async fn handle_command(inv: Invocation, place: Place) -> Outcome {
             None => return Outcome::Reply("**Error:** Missing prompt".into()),
          };
          let opts = Options::load();
-         let agent = get_opt_str(&inv, "agent").unwrap_or(opts.default_agent);
+         let agent = get_opt_str(&inv, "agent").unwrap_or_else(|| opts.orca_agent_id().to_owned());
          let active = ACTIVE_SESSION.with(|s| s.borrow().clone());
          let payload = serde_json::json!({ "prompt": prompt, "agent": agent }).to_string();
          let res = match active {
@@ -1151,6 +2000,39 @@ async fn execute_rpc(item: &serde_json::Value) -> serde_json::Value {
                serde_json::json!({ "ok": true, "columns": rows.columns, "rows": mapped_rows })
             },
             Err(e) => serde_json::json!({ "ok": false, "error": e }),
+         }
+      },
+      "SHOW_MESSAGE_NOTE" => {
+         let mid_str = item
+            .get("body")
+            .and_then(|b| b.get("message_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+         let text = item
+            .get("body")
+            .and_then(|b| b.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+         match mid_str.parse::<u64>() {
+            Ok(mid) if !text.is_empty() => {
+               set_note(mid, text.to_owned());
+               serde_json::json!({ "ok": true, "message_id": mid_str })
+            },
+            _ => serde_json::json!({ "ok": false, "error": "Invalid message_id or empty text" }),
+         }
+      },
+      "CLEAR_MESSAGE_NOTE" => {
+         let mid_str = item
+            .get("body")
+            .and_then(|b| b.get("message_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+         match mid_str.parse::<u64>() {
+            Ok(mid) => {
+               clear_note(mid);
+               serde_json::json!({ "ok": true, "message_id": mid_str })
+            },
+            _ => serde_json::json!({ "ok": false, "error": "Invalid message_id" }),
          }
       },
       "ONLINE_FRIENDS" => serde_json::json!({ "ok": true, "online_friends": gateway::online_friends() }),

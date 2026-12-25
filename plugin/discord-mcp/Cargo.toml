@@ -1,5 +1,5 @@
 [package]
-name              = "orca-control"
+name              = "discord-mcp"
 version           = "1.1.0"
 edition.workspace = true
 publish.workspace = true
