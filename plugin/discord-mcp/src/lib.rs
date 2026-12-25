@@ -7,7 +7,7 @@ mod util;
 use languages::{
    DEFAULT_LANG_CODE,
    Language,
-   build_analyze_prompt,
+   build_channel_digest_prompt,
    build_explain_prompt,
    build_summary_prompt,
    build_translate_prompt,
@@ -23,18 +23,6 @@ use util::{
 
 use sunbird::plugin::{
    appearance,
-   commands::{
-      Branch,
-      Command,
-      CommandOption,
-      CommandShape,
-      Invocation,
-      OptionKind,
-      OptionValue,
-      Outcome,
-      Subcommand,
-      declare_command,
-   },
    discord,
    discord_write,
    entities::Message,
@@ -45,7 +33,7 @@ use sunbird::plugin::{
    storage,
    stores,
    tweaks,
-   types::{Place, Platform, Snowflake},
+   types::{Icon, Place, Platform, Snowflake},
    ui::{
       Action,
       Align,
@@ -89,7 +77,6 @@ use sunbird_sdk::Decoration;
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
 
 const PLUGIN_VERSION: &str = "1.1.0";
-const MAX_REPLY_BYTES: usize = 1800;
 const MAX_EVENT_JSON_BYTES: usize = 65_536;
 
 const AI_PROVIDER_OPTIONS: &[(&str, &str)] = &[
@@ -136,6 +123,8 @@ struct Options {
    show_hover_ask_ai:    bool,
    forward_events:       bool,
    forward_presence:     bool,
+   digest_limit:         usize,
+   blocked_digest_channels: String,
 }
 
 impl Options {
@@ -169,10 +158,17 @@ impl Options {
       let ai_custom_bin = Self::get_stored_str("ai_custom_bin", &Self::get_text("ai_custom_bin", ""));
       let ai_custom_args = Self::get_stored_str("ai_custom_args", &Self::get_text("ai_custom_args", ""));
       let ai_exec_mode = Self::get_stored_str("ai_exec_mode", &Self::get_text("ai_exec_mode", "auto"));
+      let bridge_url = Self::get_stored_str("bridge_url", &Self::get_text("bridge_url", "http://127.0.0.1:7842"));
+      let bridge_token = Self::get_stored_str("bridge_token", &Self::get_text("bridge_token", ""));
+      let digest_limit = Self::get_text("digest_limit", "100")
+         .parse::<usize>()
+         .ok()
+         .filter(|n| matches!(n, 25 | 50 | 100))
+         .unwrap_or(100);
 
       Self {
-         bridge_url:           Self::get_text("bridge_url", "http://127.0.0.1:7842"),
-         bridge_token:         Self::get_text("bridge_token", ""),
+         bridge_url,
+         bridge_token,
          ai_provider:          Self::get_text("ai_provider", "auto"),
          ai_model:             Self::get_text("ai_model", ""),
          ai_custom_bin,
@@ -184,15 +180,8 @@ impl Options {
          show_hover_ask_ai:    Self::get_switch("show_hover_ask_ai", true),
          forward_events:       Self::get_switch("forward_events", true),
          forward_presence:     true,
-      }
-   }
-
-   fn orca_agent_id(&self) -> &'static str {
-      match self.ai_provider.as_str() {
-         "codex" | "codex-desktop" => "codex",
-         "claude" | "claude-desktop" => "claude",
-         "opencode" | "opencode-desktop" => "opencode",
-         _ => "antigravity",
+         digest_limit,
+         blocked_digest_channels: Self::get_text("blocked_digest_channels", ""),
       }
    }
 }
@@ -210,6 +199,7 @@ fn t() -> &'static i18n::UiStrings {
 
 fn define_settings_page() {
    let ui = t();
+   let active_lang = active_language();
    let provider_choices: Vec<settings::Choice> = AI_PROVIDER_OPTIONS
       .iter()
       .map(|(v, l)| {
@@ -222,14 +212,6 @@ fn define_settings_page() {
             value: (*v).to_owned(),
             label: label.to_owned(),
          }
-      })
-      .collect();
-
-   let lang_choices: Vec<settings::Choice> = languages::LIVING_LANGUAGES
-      .iter()
-      .map(|l| settings::Choice {
-         value: l.code.to_owned(),
-         label: l.display_label(),
       })
       .collect();
 
@@ -250,19 +232,29 @@ fn define_settings_page() {
          kind: settings::FieldKind::Basic(settings::Kind::Text(String::new())),
       },
       settings::Field {
-         key: "target_language".into(),
-         title: ui.s_lang_title.into(),
-         description: Some(ui.s_lang_desc.into()),
+         key: "target_language_picker".into(),
+         title: active_lang.display_label(),
+         description: Some(format!("{}\n{}", ui.s_lang_title, ui.s_lang_desc)),
+         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
+      },
+      settings::Field {
+         key: "digest_limit".into(),
+         title: "Channel summary messages".into(),
+         description: Some("Number of recent messages used by Channel Digest".into()),
          kind: settings::FieldKind::Basic(settings::Kind::Select(settings::Select {
-            options: lang_choices,
-            default: DEFAULT_LANG_CODE.into(),
+            options: vec![
+               settings::Choice { value: "25".into(), label: "25".into() },
+               settings::Choice { value: "50".into(), label: "50".into() },
+               settings::Choice { value: "100".into(), label: "100 (maximum)".into() },
+            ],
+            default: "100".into(),
          })),
       },
       settings::Field {
-         key: "search_language_btn".into(),
-         title: ui.s_search_lang_title.into(),
-         description: Some(ui.s_search_lang_desc.into()),
-         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
+         key: "blocked_digest_channels".into(),
+         title: "Channels excluded from AI summaries".into(),
+         description: Some("Comma-separated channel IDs that must never be sent to an AI provider".into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Text(String::new())),
       },
       settings::Field {
          key: "show_hover_translate".into(),
@@ -293,21 +285,21 @@ fn define_settings_page() {
       },
       settings::Field {
          key: "custom_tool_btn".into(),
-         title: ui.s_custom_exec_title.into(),
-         description: Some(ui.s_custom_exec_desc.into()),
+         title: ui.btn_configure.into(),
+         description: Some(format!("{}\n{}", ui.s_custom_exec_title, ui.s_custom_exec_desc)),
          kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
       },
       settings::Field {
-         key: "bridge_token".into(),
-         title: ui.s_bridge_token_title.into(),
-         description: Some(ui.s_bridge_token_desc.into()),
-         kind: settings::FieldKind::Basic(settings::Kind::Secret(String::new())),
+         key: "connection_btn".into(),
+         title: ui.btn_configure.into(),
+         description: Some(format!("{}\n{}", ui.s_connection_title, ui.s_connection_desc)),
+         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
       },
       settings::Field {
-         key: "bridge_url".into(),
-         title: ui.s_bridge_url_title.into(),
-         description: Some(ui.s_bridge_url_desc.into()),
-         kind: settings::FieldKind::Basic(settings::Kind::Text("http://127.0.0.1:7842".into())),
+         key: "bridge_status_btn".into(),
+         title: ui.s_status_title.into(),
+         description: Some(ui.s_status_desc.into()),
+         kind: settings::FieldKind::Basic(settings::Kind::Button(None)),
       },
       settings::Field {
          key: "forward_events".into(),
@@ -324,28 +316,29 @@ fn define_settings_page() {
 
 fn register_ui_actions() -> Vec<Action> {
    let ui = t();
+   let lang = active_language();
    let mut actions = Vec::new();
    let msg_action = MessageAction {
-      row: simple_choice("Orca"),
+      row: icon_choice("AI", "Sparkles"),
       priority: 0,
       conditional: false,
       children: vec![
-         simple_choice(ui.menu_send_inbox),
-         simple_choice(ui.menu_ask_active_agent),
-         simple_choice(ui.menu_copy_json),
+         icon_choice(&format!("{} {}", ui.ask_opt_translate_prefix, lang.native), "Language"),
+         icon_choice(ui.ask_opt_summarize, "ListBullets"),
+         icon_choice(ui.ask_opt_explain, "Book"),
       ],
    };
    if let Ok(a) = add_message_action(Hook::MsgAction.into(), &msg_action) {
       actions.push(a);
    }
 
-   for (hook, label) in [
-      (Hook::TranslateButton, ui.btn_translate),
-      (Hook::SummarizeButton, ui.btn_summarize),
-      (Hook::AiButton, ui.btn_ask_ai),
+   for (hook, label, icon) in [
+      (Hook::TranslateButton, ui.btn_translate, "Language"),
+      (Hook::SummarizeButton, ui.btn_summarize, "ListBullets"),
+      (Hook::AiButton, ui.btn_ask_ai, "Sparkles"),
    ] {
       let btn = MessageAction {
-         row: simple_choice(label),
+         row: icon_choice(label, icon),
          priority: 0,
          conditional: true,
          children: vec![],
@@ -355,20 +348,14 @@ fn register_ui_actions() -> Vec<Action> {
       }
    }
 
-   for (hook, target, label) in [
-      (Hook::UserMenu, MenuTarget::User, ui.menu_send_user),
-      (Hook::ChannelMenu, MenuTarget::Channel, ui.menu_send_channel),
-      (Hook::GuildMenu, MenuTarget::Guild, ui.menu_send_guild),
-   ] {
-      let ma = MenuAction {
-         row: simple_choice(label),
-         priority: 0,
-         conditional: false,
-         children: vec![],
-      };
-      if let Ok(a) = add_menu_action(hook.into(), target, &ma) {
-         actions.push(a);
-      }
+   let chan_menu = MenuAction {
+      row: icon_choice(ui.menu_channel_digest, "ListBullets"),
+      priority: 0,
+      conditional: false,
+      children: vec![],
+   };
+   if let Ok(a) = add_menu_action(Hook::ChannelMenu.into(), MenuTarget::Channel, &chan_menu) {
+      actions.push(a);
    }
    actions
 }
@@ -385,14 +372,11 @@ fn apply_language_globally() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Hook {
-   Command = 1,
    Sync = 2,
    Rpc = 3,
    Event = 4,
    MsgAction = 5,
-   UserMenu = 6,
    ChannelMenu = 7,
-   GuildMenu = 8,
    AiButton = 9,
    NoteDecorate = 10,
    SummarizeButton = 11,
@@ -408,6 +392,14 @@ enum Hook {
    CustomModeSelect = 21,
    CustomSave = 22,
    CustomCancel = 23,
+   ReportDialog = 24,
+   ReportCopy = 25,
+   ReportClose = 26,
+   ConnDialog = 27,
+   ConnUrlInput = 28,
+   ConnTokenInput = 29,
+   ConnSave = 30,
+   ConnCancel = 31,
 }
 
 impl From<Hook> for u32 {
@@ -420,14 +412,11 @@ impl TryFrom<u32> for Hook {
    type Error = ();
    fn try_from(v: u32) -> Result<Self, ()> {
       match v {
-         1 => Ok(Hook::Command),
          2 => Ok(Hook::Sync),
          3 => Ok(Hook::Rpc),
          4 => Ok(Hook::Event),
          5 => Ok(Hook::MsgAction),
-         6 => Ok(Hook::UserMenu),
          7 => Ok(Hook::ChannelMenu),
-         8 => Ok(Hook::GuildMenu),
          9 => Ok(Hook::AiButton),
          10 => Ok(Hook::NoteDecorate),
          11 => Ok(Hook::SummarizeButton),
@@ -443,15 +432,22 @@ impl TryFrom<u32> for Hook {
          21 => Ok(Hook::CustomModeSelect),
          22 => Ok(Hook::CustomSave),
          23 => Ok(Hook::CustomCancel),
+         24 => Ok(Hook::ReportDialog),
+         25 => Ok(Hook::ReportCopy),
+         26 => Ok(Hook::ReportClose),
+         27 => Ok(Hook::ConnDialog),
+         28 => Ok(Hook::ConnUrlInput),
+         29 => Ok(Hook::ConnTokenInput),
+         30 => Ok(Hook::ConnSave),
+         31 => Ok(Hook::ConnCancel),
          _ => Err(()),
       }
    }
 }
 
-struct OrcaControl;
+struct DiscordMcp;
 
 struct Held {
-   _cmd: Option<Command>,
    _subs: Vec<gateway::Subscription>,
    _actions: Vec<Action>,
    looks: Vec<appearance::Look>,
@@ -472,34 +468,323 @@ struct CustomModalState {
    mode:     String,
 }
 
+struct ReportModalState {
+   _mounted: Mounted,
+   body:     String,
+}
+
+struct ConnModalState {
+   _mounted: Mounted,
+   url:      String,
+   token:    String,
+}
+
 const MAX_NOTES: usize = 120;
 
 thread_local! {
-   static ACTIVE_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static NOTES: RefCell<Vec<(Snowflake, String)>> = const { RefCell::new(Vec::new()) };
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static TRANSLATE_MODAL: RefCell<Option<TranslateModalState>> = const { RefCell::new(None) };
    static CUSTOM_MODAL: RefCell<Option<CustomModalState>> = const { RefCell::new(None) };
+   static REPORT_MODAL: RefCell<Option<ReportModalState>> = const { RefCell::new(None) };
+   static CONN_MODAL: RefCell<Option<ConnModalState>> = const { RefCell::new(None) };
+}
+
+fn open_connection_dialog() {
+   let ui = t();
+   let opts = Options::load();
+   let Ok(root) = Node::create(
+      Hook::ConnDialog.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(lbl) = Node::create(
+      Hook::ConnDialog.into(),
+      &Component::Text(Text {
+         value: ui.s_bridge_url_title.to_owned(),
+         style: TextStyle::Label,
+         color: None,
+      }),
+   ) {
+      root.insert(&lbl, None);
+   }
+   if let Ok(inp) = Node::create(
+      Hook::ConnUrlInput.into(),
+      &Component::Input(Input {
+         initial: opts.bridge_url.clone(),
+         placeholder: "http://127.0.0.1:7842".to_owned(),
+         style: InputStyle::Plain,
+         multiline: false,
+      }),
+   ) {
+      root.insert(&inp, None);
+   }
+   if let Ok(lbl) = Node::create(
+      Hook::ConnDialog.into(),
+      &Component::Text(Text {
+         value: ui.s_bridge_token_title.to_owned(),
+         style: TextStyle::Label,
+         color: None,
+      }),
+   ) {
+      root.insert(&lbl, None);
+   }
+   if let Ok(inp) = Node::create(
+      Hook::ConnTokenInput.into(),
+      &Component::Input(Input {
+         initial: opts.bridge_token.clone(),
+         placeholder: ui.s_bridge_token_desc.to_owned(),
+         style: InputStyle::Plain,
+         multiline: false,
+      }),
+   ) {
+      root.insert(&inp, None);
+   }
+   let Ok(footer) = Node::create(
+      Hook::ConnDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(cancel_btn) = Node::create(
+      Hook::ConnCancel.into(),
+      &Component::Button(Button {
+         label: ui.btn_cancel.to_owned(),
+         icon: None,
+         style: ButtonStyle::Secondary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&cancel_btn, None);
+   }
+   if let Ok(save_btn) = Node::create(
+      Hook::ConnSave.into(),
+      &Component::Button(Button {
+         label: ui.btn_save.to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&save_btn, None);
+   }
+   if let Ok(mounted) = open_dialog(
+      &Dialog {
+         title: ui.s_connection_title.to_owned(),
+         subtitle: Some(ui.s_connection_desc.to_owned()),
+         size: DialogSize::Medium,
+      },
+      &root,
+      Some(&footer),
+   ) {
+      CONN_MODAL.with_borrow_mut(|slot| {
+         *slot = Some(ConnModalState {
+            _mounted: mounted,
+            url: opts.bridge_url,
+            token: opts.bridge_token,
+         });
+      });
+   }
 }
 
 fn load_last_target_lang() -> String {
+   if let Some(code) = storage::get("last_target_lang")
+      .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
+      .map(|s| s.trim().to_owned())
+      .filter(|c| find_by_code(c).is_some())
+   {
+      return code;
+   }
    let from_settings = Options::load().target_language;
    if find_by_code(&from_settings).is_some() {
       return from_settings;
    }
-   storage::get("last_target_lang")
-      .and_then(|raw| serde_json::from_str::<String>(&raw).ok().or(Some(raw)))
-      .map(|s| s.trim().to_owned())
-      .filter(|c| find_by_code(c).is_some())
-      .unwrap_or_else(|| DEFAULT_LANG_CODE.to_owned())
+   DEFAULT_LANG_CODE.to_owned()
 }
 
 fn save_last_target_lang(code: &str) {
-   let _ = settings::set("target_language", &settings::Value::Text(code.to_owned()));
    if let Ok(json) = serde_json::to_string(code) {
       let _ = storage::set("last_target_lang", &json);
    }
+}
+
+fn open_report_dialog(title: String, subtitle: String, body: String) {
+   let ui = t();
+   let Ok(root) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(text_node) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Text(Text {
+         value: body.clone(),
+         style: TextStyle::Body,
+         color: None,
+      }),
+   ) {
+      root.insert(&text_node, None);
+   }
+   let Ok(footer) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(copy_btn) = Node::create(
+      Hook::ReportCopy.into(),
+      &Component::Button(Button {
+         label: ui.btn_copy.to_owned(),
+         icon: None,
+         style: ButtonStyle::Secondary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&copy_btn, None);
+   }
+   if let Ok(close_btn) = Node::create(
+      Hook::ReportClose.into(),
+      &Component::Button(Button {
+         label: ui.btn_close.to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&close_btn, None);
+   }
+   if let Ok(mounted) = open_dialog(
+      &Dialog {
+         title,
+         subtitle: Some(subtitle),
+         size: DialogSize::Large,
+      },
+      &root,
+      Some(&footer),
+   ) {
+      REPORT_MODAL.with_borrow_mut(|slot| {
+         *slot = Some(ReportModalState { _mounted: mounted, body });
+      });
+   }
+}
+
+async fn fetch_channel_messages(channel_id: &str, limit: usize) -> Result<Vec<(String, String, String)>, String> {
+   let resp = discord::get(format!("/channels/{channel_id}/messages?limit={limit}"))
+      .await
+      .map_err(|e| format!("Discord read error: {e:?}"))?;
+   let list: Vec<serde_json::Value> =
+      serde_json::from_str(&resp.body).map_err(|e| format!("JSON parse error: {e}"))?;
+   let mut out = Vec::with_capacity(list.len());
+   for m in list {
+      let ts = m
+         .get("timestamp")
+         .and_then(|v| v.as_str())
+         .unwrap_or("")
+         .chars()
+         .take(10)
+         .collect::<String>();
+      let author = m
+         .get("author")
+         .and_then(|a| {
+            a.get("global_name")
+               .and_then(|v| v.as_str())
+               .or_else(|| a.get("username").and_then(|v| v.as_str()))
+         })
+         .unwrap_or("user")
+         .to_owned();
+      let mut text = m
+         .get("content")
+         .and_then(|v| v.as_str())
+         .unwrap_or("")
+         .to_owned();
+      if let Some(embeds) = m.get("embeds").and_then(|v| v.as_array()) {
+         for e in embeds.iter().take(2) {
+            for k in ["title", "description", "url"] {
+               if let Some(s) = e.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                  text.push(' ');
+                  text.push_str(s);
+               }
+            }
+         }
+      }
+      if !text.trim().is_empty() {
+         out.push((ts, author, text));
+      }
+   }
+   Ok(out)
+}
+
+async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String), String> {
+   let ui = t();
+   let lang = active_language();
+   let opts = Options::load();
+   let blocked = opts
+      .blocked_digest_channels
+      .split(',')
+      .map(str::trim)
+      .any(|id| !id.is_empty() && id == channel_id);
+   if blocked {
+      return Err("Channel summaries are disabled for this channel.".to_owned());
+   }
+   // Discord permits up to 100 messages per channel-history request.
+   let msgs = fetch_channel_messages(channel_id, opts.digest_limit).await?;
+   let mut transcript = String::new();
+   let mut kept = 0usize;
+   for (date, author, text) in &msgs {
+      let trimmed = text.trim();
+      if trimmed.is_empty() {
+         continue;
+      }
+      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 500));
+      if transcript.len() + line.len() > 64_000 {
+         break;
+      }
+      transcript.push_str(&line);
+      kept += 1;
+   }
+   if kept == 0 {
+      return Err("No messages found in this channel.".to_owned());
+   }
+   toast(ui.pending_digest);
+   let prompt = build_channel_digest_prompt(lang);
+   let payload = serde_json::json!({
+      "prompt": prompt,
+      "content": transcript,
+      "provider": opts.ai_provider.trim(),
+      "default_model": opts.ai_model.trim(),
+      "custom_bin": opts.ai_custom_bin.trim(),
+      "custom_args": opts.ai_custom_args,
+      "exec_mode": opts.ai_exec_mode.trim(),
+   });
+   let raw = bridge_request(http::Method::Post, "/discord/ai-run", Some(&payload.to_string())).await?;
+   let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("JSON: {e}"))?;
+   let provider = val.get("provider").and_then(|v| v.as_str()).unwrap_or("AI").to_owned();
+   let text = val.get("result").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+   let sub = format!("{provider} · {kept} msgs");
+   Ok((sub, text))
 }
 
 fn open_language_picker_dialog() {
@@ -845,49 +1130,53 @@ fn clear_note(id: Snowflake) {
    });
 }
 
-fn opt_text(name: &str, description: &str, required: bool) -> CommandOption {
-   CommandOption {
-      name: name.into(),
-      description: description.into(),
-      kind: OptionKind::Text,
-      required,
-      choices: vec![],
-      min_value: None,
-      max_value: None,
-      min_length: None,
-      max_length: None,
-      channel_types: vec![],
-      autocomplete: false,
-   }
+async fn open_bridge_status_dialog() {
+   let ui = t();
+   let opts = Options::load();
+   let lang = active_language();
+   let (sub, body) = match bridge_request(http::Method::Get, "/health", None).await {
+      Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+         Ok(v) => {
+            let ver = v.get("bridgeVersion").and_then(|x| x.as_str()).unwrap_or("?");
+            let rt = v.get("runtime").and_then(|x| x.as_str()).unwrap_or("rust");
+            let up = v.get("uptimeSeconds").and_then(|x| x.as_u64()).unwrap_or(0);
+            let conn = v.get("pluginConnected").and_then(|x| x.as_bool()).unwrap_or(false);
+            let evs = v.get("eventsBuffered").and_then(|x| x.as_u64()).unwrap_or(0);
+            let tasks = v.get("aiTasksBuffered").and_then(|x| x.as_u64()).unwrap_or(0);
+            let model = if opts.ai_model.trim().is_empty() { "default" } else { opts.ai_model.trim() };
+            let report = format!(
+               "Plugin: v{PLUGIN_VERSION}\n\
+                Bridge: v{ver} ({rt})\n\
+                URL: {}\n\
+                Connected: {}\n\
+                Uptime: {up}s\n\
+                AI Provider: {} (model: {model})\n\
+                Language: {}\n\
+                Events buffered: {evs}\n\
+                AI tasks buffered: {tasks}",
+               opts.bridge_url,
+               if conn { "Yes" } else { "No" },
+               opts.ai_provider,
+               lang.display_label(),
+            );
+            (format!("OK · v{ver}"), report)
+         },
+         Err(_) => ("OK".to_owned(), raw),
+      },
+      Err(e) => (
+         "Offline".to_owned(),
+         format!("Could not reach bridge at {}:\n{e}", opts.bridge_url),
+      ),
+   };
+   open_report_dialog(ui.s_status_title.to_owned(), sub, body);
 }
 
-fn format_code_reply(title: &str, lang: &str, body: &str) -> Outcome {
-   let trimmed = truncate_utf8(body, MAX_REPLY_BYTES);
-   let suffix = if body.len() > trimmed.len() { "\n…(truncated)" } else { "" };
-   Outcome::Reply(format!("**{title}**\n```{lang}\n{trimmed}{suffix}\n```"))
-}
-
-fn simple_choice(label: &str) -> Choice {
+fn icon_choice(label: &str, mana_icon: &str) -> Choice {
    Choice {
       label: label.to_owned(),
-      icon: None,
+      icon: Some(Icon::Mana(mana_icon.to_owned())),
       danger: false,
    }
-}
-
-fn load_active_session() -> Option<String> {
-   let raw = storage::get("active_session")?;
-   serde_json::from_str::<String>(&raw).ok().or_else(|| {
-      let trimmed = raw.trim().to_owned();
-      if trimmed.is_empty() { None } else { Some(trimmed) }
-   })
-}
-
-fn save_active_session(id: &str) {
-   if let Ok(json) = serde_json::to_string(id) {
-      let _ = storage::set("active_session", &json);
-   }
-   ACTIVE_SESSION.with(|s| *s.borrow_mut() = Some(id.to_owned()));
 }
 
 fn is_full_json_event(name: &str) -> bool {
@@ -903,129 +1192,9 @@ fn is_full_json_event(name: &str) -> bool {
    min_sunbird: "2026.12.19.2012",
    enabled: true,
 )]
-impl Plugin for OrcaControl {
+impl Plugin for DiscordMcp {
    async fn init() -> Result<(), String> {
       define_settings_page();
-      if let Some(saved) = load_active_session() {
-         ACTIVE_SESSION.with(|s| *s.borrow_mut() = Some(saved));
-      }
-
-      let cmd = declare_command(
-         Hook::Command.into(),
-         "orca",
-         "Control local Orca AI agents, bridge, and media",
-         None,
-         &CommandShape::Subcommands(vec![
-            Branch::Subcommand(Subcommand {
-               name: "status".into(),
-               description: "Check Orca runtime, bridge, and plugin health".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "agents".into(),
-               description: "List installed Orca agents".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "models".into(),
-               description: "List available models for an agent".into(),
-               options: vec![opt_text("agent", "Agent ID (optional)", false)],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "worktrees".into(),
-               description: "List Orca worktrees".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "repos".into(),
-               description: "List Orca repositories".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "projects".into(),
-               description: "List Orca projects".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "sessions".into(),
-               description: "List active and recent Orca sessions".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "session".into(),
-               description: "Set active Orca session ID".into(),
-               options: vec![opt_text("id", "Orca session ID", true)],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "show".into(),
-               description: "Show details of an Orca session".into(),
-               options: vec![opt_text("id", "Session ID (optional)", false)],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "ask".into(),
-               description: "Send a prompt to Orca".into(),
-               options: vec![
-                  opt_text("prompt", "Prompt to send to Orca", true),
-                  opt_text("agent", "Agent to use (optional)", false),
-               ],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "read".into(),
-               description: "Read latest output from an Orca session".into(),
-               options: vec![opt_text("id", "Session ID (optional)", false)],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "search".into(),
-               description: "Search across all Orca agent sessions".into(),
-               options: vec![opt_text("query", "Search query", true)],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "terminals".into(),
-               description: "List Orca managed terminals".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "runs".into(),
-               description: "List Orca orchestration runs".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "tasks".into(),
-               description: "List Orca orchestration tasks".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "automations".into(),
-               description: "List Orca automations".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "hosts".into(),
-               description: "List Orca hosts and remote environments".into(),
-               options: vec![],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "media".into(),
-               description: "Control virtual camera, mic, or screenshot".into(),
-               options: vec![opt_text(
-                  "action",
-                  "cam-start|cam-stop|cam-status|mic-start|mic-stop|screenshot",
-                  true,
-               )],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "here".into(),
-               description: "Send current Discord channel context to Orca".into(),
-               options: vec![opt_text("prompt", "Optional instruction", false)],
-            }),
-            Branch::Subcommand(Subcommand {
-               name: "sync".into(),
-               description: "Flush queued Orca -> Discord messages".into(),
-               options: vec![],
-            }),
-         ]),
-      )
-      .ok();
 
       let mut subs = Vec::new();
       let filter = gateway::Filter {
@@ -1100,7 +1269,6 @@ impl Plugin for OrcaControl {
 
       HELD.with(|h| {
          *h.borrow_mut() = Some(Held {
-            _cmd: cmd,
             _subs: subs,
             _actions: actions,
             looks: Vec::new(),
@@ -1112,10 +1280,6 @@ impl Plugin for OrcaControl {
       host::defer(Hook::Rpc.into(), 0);
 
       Ok(())
-   }
-
-   async fn invoked(_tag: Hook, inv: Invocation, place: Place) -> Outcome {
-      handle_command(inv, place).await
    }
 
    async fn deferred(tag: Hook, _id: Snowflake) {
@@ -1213,8 +1377,10 @@ impl Plugin for OrcaControl {
 
    async fn setting_pressed(key: String) {
       match key.as_str() {
-         "search_language_btn" => open_language_picker_dialog(),
+         "target_language_picker" | "search_language_btn" => open_language_picker_dialog(),
          "custom_tool_btn" => open_custom_tool_dialog(),
+         "connection_btn" => open_connection_dialog(),
+         "bridge_status_btn" => open_bridge_status_dialog().await,
          _ => {},
       }
    }
@@ -1304,6 +1470,51 @@ impl Plugin for OrcaControl {
                toast(t().toast_custom_saved);
             }
          },
+         (Hook::ReportDialog, UiEvent::Dismissed) | (Hook::ReportClose, UiEvent::Press) => {
+            REPORT_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::ReportCopy, UiEvent::Press) => {
+            REPORT_MODAL.with_borrow(|slot| {
+               if let Some(st) = slot.as_ref() {
+                  copy(&st.body);
+                  toast(t().btn_copy);
+               }
+            });
+         },
+         (Hook::ConnDialog, UiEvent::Dismissed) | (Hook::ConnCancel, UiEvent::Press) => {
+            CONN_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::ConnUrlInput, UiEvent::Input(val)) => {
+            CONN_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.url = val;
+               }
+            });
+         },
+         (Hook::ConnTokenInput, UiEvent::Input(val)) => {
+            CONN_MODAL.with_borrow_mut(|slot| {
+               if let Some(st) = slot.as_mut() {
+                  st.token = val;
+               }
+            });
+         },
+         (Hook::ConnSave, UiEvent::Press) => {
+            let taken = CONN_MODAL.with_borrow_mut(|slot| slot.take());
+            if let Some(st) = taken {
+               let url = st.url.trim();
+               if !url.is_empty() && !is_loopback_url(url) {
+                  toast("Bridge URL must be localhost / 127.0.0.1");
+                  return;
+               }
+               if let Ok(j) = serde_json::to_string(if url.is_empty() { "http://127.0.0.1:7842" } else { url }) {
+                  let _ = storage::set("bridge_url", &j);
+               }
+               if let Ok(j) = serde_json::to_string(st.token.trim()) {
+                  let _ = storage::set("bridge_token", &j);
+               }
+               toast(t().toast_connection_saved);
+            }
+         },
          _ => {},
       }
    }
@@ -1323,7 +1534,6 @@ impl Plugin for OrcaControl {
 
    async fn message_action(tag: Hook, child: Option<u32>, message: &Message) {
       let id_num = message.id();
-      let id = id_num.map(|s| s.to_string());
       let channel = message.channel().map(|s| s.to_string());
       let guild = message.guild().map(|s| s.to_string());
       let author = message.author().and_then(|u| u.id().map(|s| s.to_string()));
@@ -1360,23 +1570,30 @@ impl Plugin for OrcaControl {
          return;
       }
 
-      if tag == Hook::AiButton {
+      if tag == Hook::AiButton || tag == Hook::MsgAction {
          let Some(mid) = id_num else {
             return;
          };
-         let picked = choose(
-            Some(ui.ask_title.into()),
-            Some(ui.ask_sub.into()),
-            vec![
-               simple_choice(&format!("{} {}", ui.ask_opt_translate_prefix, lang.native)),
-               simple_choice(ui.ask_opt_summarize),
-               simple_choice(ui.ask_opt_explain),
-               simple_choice(ui.ask_opt_queue),
-            ],
-         )
-         .await;
-         let Some(idx) = picked else {
-            return;
+         let idx = if tag == Hook::MsgAction {
+            let Some(c) = child else {
+               return;
+            };
+            c
+         } else {
+            let picked = choose(
+               Some(ui.ask_title.into()),
+               Some(ui.ask_sub.into()),
+               vec![
+                  icon_choice(&format!("{} {}", ui.ask_opt_translate_prefix, lang.native), "Language"),
+                  icon_choice(ui.ask_opt_summarize, "ListBullets"),
+                  icon_choice(ui.ask_opt_explain, "Book"),
+               ],
+            )
+            .await;
+            let Some(i) = picked else {
+               return;
+            };
+            i
          };
          let (prompt, suffix, pending) = match idx {
             0 => (
@@ -1385,63 +1602,20 @@ impl Plugin for OrcaControl {
                format!("{} {}...", ui.pending_translating, lang.native),
             ),
             1 => (build_summary_prompt(&content, lang), ui.label_summary.to_owned(), ui.pending_summarizing.to_owned()),
-            2 => (build_explain_prompt(lang), ui.label_explanation.to_owned(), ui.pending_explaining.to_owned()),
-            _ => (build_analyze_prompt(lang), "AI".to_owned(), ui.pending_sent_ai.to_owned()),
+            _ => (build_explain_prompt(lang), ui.label_explanation.to_owned(), ui.pending_explaining.to_owned()),
          };
          submit_ai_task(mid, channel, guild, author, content, prompt, &suffix, &pending).await;
-         return;
-      }
-      let payload = serde_json::json!({
-         "kind": "message",
-         "id": id,
-         "channel_id": channel,
-         "guild_id": guild,
-         "author_id": author,
-         "content": content,
-      });
-
-      match child {
-         Some(2) => {
-            if let Ok(pretty) = serde_json::to_string_pretty(&payload) {
-               copy(&pretty);
-               toast(ui.toast_copied_json);
-            }
-         },
-         Some(1) => {
-            let prompt = format!(
-               "Discord message (guild={:?}, channel={:?}, id={:?}, author={:?}):\n{}",
-               guild, channel, id, author, content
-            );
-            let active = ACTIVE_SESSION.with(|s| s.borrow().clone());
-            let opts = Options::load();
-            let req = serde_json::json!({ "prompt": prompt, "agent": opts.orca_agent_id() });
-            let res = match active {
-               Some(sid) => bridge_request(http::Method::Post, &format!("/sessions/{sid}/send"), Some(&req.to_string())).await,
-               None => bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await,
-            };
-            match res {
-               Ok(_) => toast(ui.toast_sent_orca),
-               Err(e) => toast(truncate_utf8(&format!("{} {e}", ui.err_orca), 120)),
-            }
-         },
-         _ => match bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await {
-            Ok(_) => toast(ui.toast_saved_inbox),
-            Err(e) => toast(truncate_utf8(&format!("{} {e}", ui.err_orca), 120)),
-         },
       }
    }
 
-   async fn menu_action(_tag: Hook, _child: Option<u32>, target: MenuTarget, id: Snowflake) {
-      let kind = match target {
-         MenuTarget::User => "user",
-         MenuTarget::Channel => "channel",
-         MenuTarget::Guild => "guild",
-      };
-      let payload = serde_json::json!({ "kind": kind, "id": id.to_string() });
+   async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: Snowflake) {
       let ui = t();
-      match bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await {
-         Ok(_) => toast(&format!("{} ({kind} {id})", ui.toast_saved_inbox)),
-         Err(e) => toast(truncate_utf8(&format!("{} {e}", ui.err_orca), 120)),
+      if tag == Hook::ChannelMenu {
+         let cid = id.to_string();
+         match run_channel_ai_brief(&cid).await {
+            Ok((sub, body)) => open_report_dialog(ui.menu_channel_digest.to_owned(), sub, body),
+            Err(e) => toast(truncate_utf8(&e, 140)),
+         }
       }
    }
 
@@ -1484,168 +1658,6 @@ async fn bridge_request(method: http::Method, path: &str, body: Option<&str>) ->
       return Err(format!("Bridge HTTP {}: {}", resp.status, truncate_utf8(&text, 300)));
    }
    Ok(text)
-}
-
-fn get_opt_str(inv: &Invocation, name: &str) -> Option<String> {
-   inv.arguments
-      .iter()
-      .find(|o| o.name == name)
-      .and_then(|o| match &o.value {
-         OptionValue::Text(s) => Some(s.clone()),
-         _ => None,
-      })
-}
-
-async fn handle_command(inv: Invocation, place: Place) -> Outcome {
-   let sub = inv.path.first().map(|s| s.as_str()).unwrap_or("status");
-   match sub {
-      "status" => match bridge_request(http::Method::Get, "/health", None).await {
-         Ok(res) => format_code_reply(&format!("Orca Bridge (plugin v{PLUGIN_VERSION})"), "json", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "agents" => match bridge_request(http::Method::Get, "/agents", None).await {
-         Ok(res) => format_code_reply("Orca Agents", "json", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "models" => {
-         let path = match get_opt_str(&inv, "agent") {
-            Some(a) => format!("/models?agent={}", url_encode(&a)),
-            None => "/models".into(),
-         };
-         match bridge_request(http::Method::Get, &path, None).await {
-            Ok(res) => format_code_reply("Orca Models", "", &res),
-            Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-         }
-      },
-      "worktrees" => match bridge_request(http::Method::Get, "/worktrees", None).await {
-         Ok(res) => format_code_reply("Orca Worktrees", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "repos" => match bridge_request(http::Method::Get, "/orca/repos", None).await {
-         Ok(res) => format_code_reply("Orca Repos", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "projects" => match bridge_request(http::Method::Get, "/orca/projects", None).await {
-         Ok(res) => format_code_reply("Orca Projects", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "sessions" => match bridge_request(http::Method::Get, "/sessions", None).await {
-         Ok(res) => format_code_reply("Orca Sessions", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "session" => match get_opt_str(&inv, "id") {
-         Some(id) => {
-            save_active_session(&id);
-            Outcome::Reply(format!("Active Orca session set to `{id}`"))
-         },
-         None => Outcome::Reply("**Error:** Missing session id".into()),
-      },
-      "show" => {
-         let target_id = get_opt_str(&inv, "id").or_else(|| ACTIVE_SESSION.with(|s| s.borrow().clone()));
-         match target_id {
-            Some(id) => match bridge_request(http::Method::Get, &format!("/sessions/{}", url_encode(&id)), None).await {
-               Ok(res) => format_code_reply(&format!("Orca Session `{id}`"), "", &res),
-               Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-            },
-            None => Outcome::Reply("**Error:** No active session. Use `/orca session <id>` first.".into()),
-         }
-      },
-      "ask" => {
-         let prompt = match get_opt_str(&inv, "prompt") {
-            Some(p) => p,
-            None => return Outcome::Reply("**Error:** Missing prompt".into()),
-         };
-         let opts = Options::load();
-         let agent = get_opt_str(&inv, "agent").unwrap_or_else(|| opts.orca_agent_id().to_owned());
-         let active = ACTIVE_SESSION.with(|s| s.borrow().clone());
-         let payload = serde_json::json!({ "prompt": prompt, "agent": agent }).to_string();
-         let res = match active {
-            Some(ref id) => {
-               bridge_request(http::Method::Post, &format!("/sessions/{}/send", url_encode(id)), Some(&payload)).await
-            },
-            None => bridge_request(http::Method::Post, "/sessions", Some(&payload)).await,
-         };
-         match res {
-            Ok(out) => format_code_reply(&format!("Orca ({agent})"), "", &out),
-            Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-         }
-      },
-      "read" => {
-         let id = get_opt_str(&inv, "id").or_else(|| ACTIVE_SESSION.with(|s| s.borrow().clone()));
-         match id {
-            Some(sid) => match bridge_request(http::Method::Get, &format!("/sessions/{}/read", url_encode(&sid)), None).await {
-               Ok(out) => format_code_reply(&format!("Session `{sid}`"), "", &out),
-               Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-            },
-            None => Outcome::Reply("**Error:** No active session. Use `/orca session <id>` first.".into()),
-         }
-      },
-      "search" => {
-         let query = match get_opt_str(&inv, "query") {
-            Some(q) => q,
-            None => return Outcome::Reply("**Error:** Missing query".into()),
-         };
-         let path = format!("/search?q={}", url_encode(&query));
-         match bridge_request(http::Method::Get, &path, None).await {
-            Ok(res) => format_code_reply("Orca Search", "", &res),
-            Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-         }
-      },
-      "terminals" => match bridge_request(http::Method::Get, "/orca/terminals", None).await {
-         Ok(res) => format_code_reply("Orca Terminals", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "runs" => match bridge_request(http::Method::Get, "/orca/orchestration/runs", None).await {
-         Ok(res) => format_code_reply("Orca Runs", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "tasks" => match bridge_request(http::Method::Get, "/orca/orchestration/tasks", None).await {
-         Ok(res) => format_code_reply("Orca Tasks", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "automations" => match bridge_request(http::Method::Get, "/orca/automations", None).await {
-         Ok(res) => format_code_reply("Orca Automations", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "hosts" => match bridge_request(http::Method::Get, "/hosts", None).await {
-         Ok(res) => format_code_reply("Orca Hosts", "", &res),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      "media" => {
-         let action = get_opt_str(&inv, "action").unwrap_or_default();
-         let res = match action.as_str() {
-            "cam-start" => bridge_request(http::Method::Post, "/video/virtual-camera/start", Some("{}")).await,
-            "cam-stop" => bridge_request(http::Method::Delete, "/video/virtual-camera", None).await,
-            "cam-status" => bridge_request(http::Method::Get, "/video/virtual-camera", None).await,
-            "mic-start" => bridge_request(http::Method::Post, "/audio/virtual-mic/create", Some("{}")).await,
-            "mic-stop" => bridge_request(http::Method::Delete, "/audio/virtual-mic", None).await,
-            "screenshot" => bridge_request(http::Method::Post, "/video/screenshot", Some(r#"{"mode":"fullscreen"}"#)).await,
-            _ => return Outcome::Reply("Actions: `cam-start`, `cam-stop`, `cam-status`, `mic-start`, `mic-stop`, `screenshot`".into()),
-         };
-         match res {
-            Ok(out) => format_code_reply(&format!("Media ({action})"), "json", &out),
-            Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-         }
-      },
-      "here" => {
-         let prompt = get_opt_str(&inv, "prompt").unwrap_or_default();
-         let payload = serde_json::json!({
-            "kind": "place",
-            "guild_id": place.guild.map(|g| g.to_string()),
-            "channel_id": place.channel.map(|c| c.to_string()),
-            "prompt": prompt,
-         });
-         match bridge_request(http::Method::Post, "/discord/inbox", Some(&payload.to_string())).await {
-            Ok(_) => Outcome::Reply("Sent current channel context to Orca inbox.".into()),
-            Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-         }
-      },
-      "sync" => match sync_outbox_path("/discord/outbox").await {
-         Ok(msg) => Outcome::Reply(msg),
-         Err(e) => Outcome::Reply(format!("**Error:** {e}")),
-      },
-      _ => Outcome::Reply(format!("**Error:** Unknown subcommand: {sub}")),
-   }
 }
 
 async fn resolve_dm_channel(recipient: &str) -> Result<String, String> {
@@ -1722,7 +1734,7 @@ async fn sync_outbox_path(path: &str) -> Result<String, String> {
    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("JSON error: {e}"))?;
    let items = val.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
    if items.is_empty() {
-      return Ok("No queued Orca -> Discord messages.".into());
+      return Ok("No queued messages.".into());
    }
 
    let mut sent = 0usize;
@@ -1798,31 +1810,43 @@ async fn execute_rpc(item: &serde_json::Value) -> serde_json::Value {
          })
       },
       "TOAST" => {
-         let text = item.get("body").and_then(|b| b.as_str()).unwrap_or(path);
+         let text = item
+            .get("body")
+            .and_then(|b| b.as_str().or_else(|| b.get("text").and_then(|v| v.as_str())))
+            .unwrap_or(path);
          toast(text);
          serde_json::json!({ "ok": true })
       },
       "NOTIFY" => {
-         let title = item.get("body").and_then(|b| b.get("title")).and_then(|v| v.as_str()).unwrap_or("Orca");
+         let title = item.get("body").and_then(|b| b.get("title")).and_then(|v| v.as_str()).unwrap_or("discord-mcp");
          let body = item.get("body").and_then(|b| b.get("body")).and_then(|v| v.as_str()).map(String::from);
          let sticky = item.get("body").and_then(|b| b.get("sticky")).and_then(|v| v.as_bool()).unwrap_or(false);
          notify(title, body.as_deref(), sticky);
          serde_json::json!({ "ok": true })
       },
-      "CLIPBOARD_COPY" => {
-         let text = item.get("body").and_then(|b| b.as_str()).unwrap_or(path);
+      "COPY" | "CLIPBOARD_COPY" => {
+         let text = item
+            .get("body")
+            .and_then(|b| b.as_str().or_else(|| b.get("text").and_then(|v| v.as_str())))
+            .unwrap_or(path);
          copy(text);
          serde_json::json!({ "ok": true })
       },
       "OPEN_URL" => {
-         let url = item.get("body").and_then(|b| b.as_str()).unwrap_or(path);
+         let url = item
+            .get("body")
+            .and_then(|b| b.as_str().or_else(|| b.get("url").and_then(|v| v.as_str())))
+            .unwrap_or(path);
          match open_url(url) {
             Ok(()) => serde_json::json!({ "ok": true }),
             Err(e) => serde_json::json!({ "ok": false, "error": e.name() }),
          }
       },
       "INSERT_COMPOSER" => {
-         let text = item.get("body").and_then(|b| b.as_str()).unwrap_or(path);
+         let text = item
+            .get("body")
+            .and_then(|b| b.as_str().or_else(|| b.get("text").and_then(|v| v.as_str())))
+            .unwrap_or(path);
          match insert_composer(text) {
             Ok(()) => serde_json::json!({ "ok": true }),
             Err(e) => serde_json::json!({ "ok": false, "error": e.name() }),
@@ -1962,19 +1986,23 @@ async fn execute_rpc(item: &serde_json::Value) -> serde_json::Value {
          }
       },
       "SQL" => {
-         if path.is_empty() {
+         let query = item
+            .get("body")
+            .and_then(|b| b.get("query").and_then(|q| q.as_str()))
+            .unwrap_or(path);
+         if query.is_empty() || query == "/sql" {
             return serde_json::json!({ "ok": false, "error": "Missing SQL query" });
          }
          let args: Vec<String> = item
             .get("body")
-            .and_then(|b| b.as_array())
+            .and_then(|b| b.get("args").and_then(|a| a.as_array()).or_else(|| b.as_array()))
             .map(|arr| {
                arr.iter()
                   .map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))
                   .collect()
             })
             .unwrap_or_default();
-         match stores::sql(path.to_string(), args).await {
+         match stores::sql(query.to_string(), args).await {
             Ok(rows) => {
                let mapped_rows: Vec<Vec<serde_json::Value>> = rows
                   .rows
