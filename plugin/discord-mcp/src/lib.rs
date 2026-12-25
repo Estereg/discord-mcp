@@ -18,10 +18,13 @@ use util::{
    collect_mention_ids,
    encode_base64,
    extract_links,
+   friendly_link_label,
    is_channel_blocked,
    is_loopback_url,
+   media_preview_url,
    resolve_discord_syntax,
    split_bold_lead,
+   strip_bare_urls,
    strip_inline_markdown,
    truncate_utf8,
    url_encode,
@@ -50,6 +53,7 @@ use sunbird::plugin::{
       Decorator,
       Dialog,
       DialogSize,
+      Image,
       Input,
       InputStyle,
       MenuAction,
@@ -580,16 +584,33 @@ fn push_report_text(root: &Node, value: String, style: TextStyle) {
 }
 
 fn push_report_link(root: &Node, links: &mut Vec<String>, label: String, url: String) {
+   if let Some((preview_url, width, height)) = media_preview_url(&url) {
+      if let Ok(img) = Node::create(
+         Hook::ReportDialog.into(),
+         &Component::Image(Image {
+            url: preview_url,
+            width,
+            height,
+         }),
+      ) {
+         root.insert(&img, None);
+      }
+   }
    if links.len() >= 512 {
-      push_report_text(root, url, TextStyle::Muted);
+      push_report_text(root, label, TextStyle::Muted);
       return;
    }
    let idx = links.len() as u16;
+   let display_label = if label.starts_with("http://") || label.starts_with("https://") {
+      friendly_link_label(&label)
+   } else {
+      label
+   };
    links.push(url);
    if let Ok(btn) = Node::create(
       Hook::ReportLink(idx).into(),
       &Component::Button(Button {
-         label,
+         label: display_label,
          icon: Some(Icon::Mana("BrowserLink".to_owned())),
          style: ButtonStyle::Ghost,
          active: false,
@@ -693,13 +714,13 @@ fn render_markdown_to_nodes(
          continue;
       }
 
-      // Standalone URL line -> clickable button
+      // Standalone URL line -> inline preview (if image/GIF/video) + clickable button
       if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && !trimmed.contains(' ') {
          flush_plain(&mut plain_buf, &mut has_content);
          let url = trimmed
             .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '>'))
             .to_owned();
-         push_report_link(root, links, url.clone(), url);
+         push_report_link(root, links, friendly_link_label(&url), url);
          has_content = true;
          continue;
       }
@@ -767,10 +788,17 @@ fn render_markdown_to_nodes(
             flush_plain(&mut plain_buf, &mut has_content);
             let item_links = extract_links(sub_raw);
             let clean = strip_inline_markdown(sub_raw.trim());
-            if item_links.len() == 1 && (clean.trim() == item_links[0].0 || clean.trim() == item_links[0].1) {
+            let clean_no_urls = if item_links.is_empty() {
+               clean.clone()
+            } else {
+               strip_bare_urls(&clean)
+            };
+            if item_links.len() == 1 && (clean_no_urls.is_empty() || clean_no_urls == item_links[0].0) {
                push_report_link(root, links, item_links[0].0.clone(), item_links[0].1.clone());
             } else {
-               push_report_text(root, format!("    ◦ {clean}"), TextStyle::Muted);
+               if !clean_no_urls.is_empty() {
+                  push_report_text(root, format!("    ◦ {clean_no_urls}"), TextStyle::Muted);
+               }
                for (lbl, u) in item_links {
                   push_report_link(root, links, lbl, u);
                }
@@ -789,22 +817,29 @@ fn render_markdown_to_nodes(
          flush_plain(&mut plain_buf, &mut has_content);
          let item_links = extract_links(item_raw);
          let (lead, rest) = split_bold_lead(item_raw);
+         let rest_no_urls = if item_links.is_empty() {
+            rest.clone()
+         } else {
+            strip_bare_urls(&rest)
+         };
          if let Some(title) = lead {
-            if item_links.len() == 1 && (rest.is_empty() || rest == item_links[0].0 || rest == item_links[0].1) {
+            if item_links.len() == 1 && (rest_no_urls.is_empty() || rest_no_urls == item_links[0].0) {
                push_report_link(root, links, title, item_links[0].1.clone());
             } else {
                push_report_text(root, format!("• {title}"), TextStyle::Body);
-               if !rest.is_empty() {
-                  push_report_text(root, format!("  {rest}"), TextStyle::Muted);
+               if !rest_no_urls.is_empty() {
+                  push_report_text(root, format!("  {rest_no_urls}"), TextStyle::Muted);
                }
                for (lbl, u) in item_links {
                   push_report_link(root, links, lbl, u);
                }
             }
-         } else if item_links.len() == 1 && (rest == item_links[0].0 || rest == item_links[0].1) {
+         } else if item_links.len() == 1 && (rest_no_urls.is_empty() || rest_no_urls == item_links[0].0) {
             push_report_link(root, links, item_links[0].0.clone(), item_links[0].1.clone());
          } else {
-            push_report_text(root, format!("• {rest}"), TextStyle::Body);
+            if !rest_no_urls.is_empty() {
+               push_report_text(root, format!("• {rest_no_urls}"), TextStyle::Body);
+            }
             for (lbl, u) in item_links {
                push_report_link(root, links, lbl, u);
             }
@@ -1061,13 +1096,24 @@ async fn fetch_channel_messages(
          .unwrap_or("")
          .to_owned();
 
-      // Embeds (title, description, url, fields)
+      // Embeds (title, description, url, image/thumbnail, fields)
       if let Some(embeds) = m.get("embeds").and_then(|v| v.as_array()) {
          for e in embeds.iter().take(2) {
             for k in ["title", "description", "url"] {
                if let Some(s) = e.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                   text.push(' ');
                   text.push_str(s);
+               }
+            }
+            for media_key in ["image", "thumbnail"] {
+               if let Some(u) = e
+                  .get(media_key)
+                  .and_then(|obj| obj.get("url"))
+                  .and_then(|v| v.as_str())
+                  .filter(|s| !s.is_empty())
+               {
+                  text.push(' ');
+                  text.push_str(u);
                }
             }
             if let Some(fields) = e.get("fields").and_then(|v| v.as_array()) {
@@ -1128,11 +1174,18 @@ async fn fetch_channel_messages(
          }
       }
 
-      // Stickers
+      // Stickers (include CDN image URL for PNG/APNG/WebP/GIF; Lottie format_type=3 stays name-only)
       if let Some(stickers) = m.get("sticker_items").and_then(|v| v.as_array()) {
          for st in stickers.iter().take(2) {
-            if let Some(sn) = st.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            let sn = st.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = st.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let fmt = st.get("format_type").and_then(|v| v.as_u64()).unwrap_or(0);
+            if !sn.is_empty() {
                text.push_str(&format!(" [Sticker: {sn}]"));
+            }
+            if !sid.is_empty() && fmt != 3 {
+               let ext = if fmt == 4 { "gif" } else { "png" };
+               text.push_str(&format!(" https://media.discordapp.net/stickers/{sid}.{ext}"));
             }
          }
       }
@@ -1225,7 +1278,7 @@ async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String, Resol
       if trimmed.is_empty() {
          continue;
       }
-      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 500));
+      let line = format!("[{date}] {author}: {}\n", truncate_utf8(trimmed, 2_000));
       if transcript.len() + line.len() > 64_000 {
          break;
       }

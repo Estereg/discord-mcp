@@ -321,7 +321,11 @@ pub fn extract_links(input: &str) -> Vec<(String, String)> {
                   && !url.contains(char::is_whitespace)
                   && !out.iter().any(|(_, u)| u == url)
                {
-                  let clean_label = if label.is_empty() { url.to_owned() } else { label };
+                  let clean_label = if label.is_empty() {
+                     friendly_link_label(url)
+                  } else {
+                     label
+                  };
                   out.push((clean_label, url.to_owned()));
                }
                i = url_start + close_par + 1;
@@ -341,10 +345,90 @@ pub fn extract_links(input: &str) -> Vec<(String, String)> {
       if (candidate.starts_with("https://") || candidate.starts_with("http://"))
          && !out.iter().any(|(_, u)| u == candidate)
       {
-         out.push((candidate.to_owned(), candidate.to_owned()));
+         out.push((friendly_link_label(candidate), candidate.to_owned()));
       }
    }
    out
+}
+
+fn url_path_ext(url: &str) -> String {
+   let path = url.split(['?', '#']).next().unwrap_or(url);
+   path
+      .rsplit('/')
+      .next()
+      .and_then(|seg| seg.rsplit_once('.'))
+      .map(|(_, ext)| ext.to_ascii_lowercase())
+      .unwrap_or_default()
+}
+
+/// Produce a short, readable button label for a URL (filename for CDN media, clean host/path otherwise).
+pub fn friendly_link_label(url: &str) -> String {
+   let without_query = url.split(['?', '#']).next().unwrap_or(url);
+   let ext = url_path_ext(url);
+   let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv");
+   let is_media = is_video || matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif");
+
+   if is_media || without_query.contains("cdn.discordapp.com/") || without_query.contains("media.discordapp.net/") {
+      if let Some(fname) = without_query.rsplit('/').next().filter(|s| !s.is_empty()) {
+         let clean = fname.replace("%20", " ");
+         return if is_video {
+            format!("▶ {clean}")
+         } else {
+            clean
+         };
+      }
+   }
+   let stripped = url
+      .strip_prefix("https://")
+      .or_else(|| url.strip_prefix("http://"))
+      .unwrap_or(url)
+      .trim_end_matches('/');
+   if stripped.len() > 72 {
+      format!("{}...", truncate_utf8(stripped, 69))
+   } else {
+      stripped.to_owned()
+   }
+}
+
+/// Return an inline `Component::Image` preview `(url, width, height)` for image, GIF,
+/// sticker, or Discord video attachment URLs (via Discord's media proxy thumbnail).
+pub fn media_preview_url(url: &str) -> Option<(String, u32, u32)> {
+   let ext = url_path_ext(url);
+   let is_sticker = url.contains("/stickers/");
+   if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif") {
+      if is_sticker {
+         return Some((url.to_owned(), 128, 128));
+      }
+      return Some((url.to_owned(), 360, 200));
+   }
+   if matches!(ext.as_str(), "mp4" | "mov" | "webm")
+      && (url.starts_with("https://cdn.discordapp.com/") || url.starts_with("https://media.discordapp.net/"))
+   {
+      let proxied = url.replacen("https://cdn.discordapp.com/", "https://media.discordapp.net/", 1);
+      let sep = if proxied.contains('?') { '&' } else { '?' };
+      return Some((format!("{proxied}{sep}format=webp&width=640&height=360"), 360, 200));
+   }
+   None
+}
+
+/// Strip bare `http(s)://...` URLs from display text when they are already rendered as buttons.
+pub fn strip_bare_urls(input: &str) -> String {
+   let mut kept = Vec::new();
+   for word in input.split_whitespace() {
+      let trimmed = word.trim_matches(|c: char| {
+         matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '"' | '\'' | ',' | '.' | ';')
+      });
+      if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+         continue;
+      }
+      kept.push(word);
+   }
+   kept
+      .join(" ")
+      .trim()
+      .trim_end_matches(':')
+      .trim()
+      .to_owned()
 }
 
 /// Remove inline Markdown syntax (`***`, `**`, `__`, `*`, `_`, `` ` ``, `~~`, `||`,
@@ -543,6 +627,22 @@ mod tests {
       let links = extract_links("See [Falcon Docs](https://docs.corvus-labs.io/falcon#quic) and https://github.com/corvus-labs-io/");
       assert_eq!(links.len(), 2);
       assert_eq!(links[0], ("Falcon Docs".into(), "https://docs.corvus-labs.io/falcon#quic".into()));
-      assert_eq!(links[1], ("https://github.com/corvus-labs-io/".into(), "https://github.com/corvus-labs-io/".into()));
+      assert_eq!(links[1], ("github.com/corvus-labs-io".into(), "https://github.com/corvus-labs-io/".into()));
+
+      assert_eq!(
+         friendly_link_label("https://cdn.discordapp.com/attachments/1/2/Giveaway_Short.mp4?ex=1&is=2"),
+         "▶ Giveaway_Short.mp4"
+      );
+      assert_eq!(
+         friendly_link_label("https://cdn.discordapp.com/attachments/1/2/Screenshot.png?ex=1"),
+         "Screenshot.png"
+      );
+      let (thumb, w, h) = media_preview_url("https://cdn.discordapp.com/attachments/1/2/Giveaway_Short.mp4?ex=1").unwrap();
+      assert!(thumb.starts_with("https://media.discordapp.net/attachments/1/2/Giveaway_Short.mp4?ex=1&format=webp"));
+      assert_eq!((w, h), (360, 200));
+      assert_eq!(
+         strip_bare_urls("Video del sorteo (2026-02-16): https://cdn.discordapp.com/attachments/1/2/a.mp4?ex=1"),
+         "Video del sorteo (2026-02-16)"
+      );
    }
 }
