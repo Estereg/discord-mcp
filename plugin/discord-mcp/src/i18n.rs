@@ -2,6 +2,7 @@
 /// All user-visible labels, settings, menus, modals, toasts, and error messages
 /// are resolved through `strings(lang_code)` so there are no scattered hardcoded strings.
 /// Internal AI prompts remain strictly in English (see `languages.rs`).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct UiStrings {
    // Settings page
@@ -935,6 +936,147 @@ pub fn strings(code: &str) -> &'static UiStrings {
       "fa" => &crate::i18n_extra::FA,
       "bn" => &crate::i18n_extra::BN,
       _ => &EN,
+   }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DigestStrings {
+   pub generating: &'static str,
+   pub fetching: &'static str,
+   pub ready: &'static str,
+   pub failed: &'static str,
+   pub cancelled: &'static str,
+   pub reconnecting: &'static str,
+   pub already_running: &'static str,
+   pub notify_ready_title: &'static str,
+   pub notify_ready_body: &'static str,
+   pub notify_error_title: &'static str,
+   pub btn_open: &'static str,
+   pub btn_retry: &'static str,
+   pub btn_regenerate: &'static str,
+   pub btn_dismiss: &'static str,
+   pub btn_all_digests: &'static str,
+   pub center_title: &'static str,
+   pub center_sub: &'static str,
+   pub center_empty: &'static str,
+   pub status_dialog_sub: &'static str,
+   pub status_running_hint: &'static str,
+   pub status_timeout: &'static str,
+   pub status_conn_lost: &'static str,
+   pub more_suffix: &'static str,
+}
+
+const DIGEST_EN: DigestStrings = DigestStrings {
+   generating: "Generating summary...",
+   fetching: "Reading channel messages...",
+   ready: "Summary ready",
+   failed: "Summary failed",
+   cancelled: "Summary cancelled",
+   reconnecting: "Reconnecting to bridge...",
+   already_running: "A summary is already generating for this channel.",
+   notify_ready_title: "Channel summary ready",
+   notify_ready_body: "Click View in the summary panel to open it.",
+   notify_error_title: "Channel summary failed",
+   btn_open: "View",
+   btn_retry: "Retry",
+   btn_regenerate: "Regenerate",
+   btn_dismiss: "Dismiss",
+   btn_all_digests: "Summaries",
+   center_title: "Channel Summaries",
+   center_sub: "Active, ready, and recent summaries by channel",
+   center_empty: "No active or recent channel summaries.",
+   status_dialog_sub: "You can switch channels or servers while this runs.",
+   status_running_hint: "Generating in background. You will be notified when it is ready.",
+   status_timeout: "Timed out waiting for AI response.",
+   status_conn_lost: "Lost connection to local bridge. Retrying...",
+   more_suffix: "more",
+};
+
+const DIGEST_ES: DigestStrings = DigestStrings {
+   generating: "Generando resumen...",
+   fetching: "Leyendo mensajes del canal...",
+   ready: "Resumen listo",
+   failed: "Error al resumir",
+   cancelled: "Resumen cancelado",
+   reconnecting: "Reconectando al bridge...",
+   already_running: "Ya se está generando un resumen para este canal.",
+   notify_ready_title: "Resumen del canal listo",
+   notify_ready_body: "Haz clic en Ver en el panel inferior para abrirlo.",
+   notify_error_title: "Error en el resumen del canal",
+   btn_open: "Ver",
+   btn_retry: "Reintentar",
+   btn_regenerate: "Regenerar",
+   btn_dismiss: "Descartar",
+   btn_all_digests: "Resúmenes",
+   center_title: "Resúmenes de canales",
+   center_sub: "Estado activo, listos y recientes por canal y servidor",
+   center_empty: "No hay resúmenes activos ni recientes.",
+   status_dialog_sub: "Puedes cambiar de canal o servidor sin interrumpir el proceso.",
+   status_running_hint: "Generando en segundo plano. Te avisaremos en cuanto esté listo.",
+   status_timeout: "Se agotó el tiempo de espera de la IA.",
+   status_conn_lost: "Se perdió la conexión con el bridge local. Reintentando...",
+   more_suffix: "más",
+};
+
+const DIGEST_PT: DigestStrings = DigestStrings {
+   generating: "Gerando resumo...",
+   fetching: "Lendo mensagens do canal...",
+   ready: "Resumo pronto",
+   failed: "Erro no resumo",
+   cancelled: "Resumo cancelado",
+   reconnecting: "Reconectando ao bridge...",
+   already_running: "Já existe um resumo em andamento para este canal.",
+   notify_ready_title: "Resumo do canal pronto",
+   notify_ready_body: "Clique em Ver no painel inferior para abrir.",
+   notify_error_title: "Erro no resumo do canal",
+   btn_open: "Ver",
+   btn_retry: "Tentar novamente",
+   btn_regenerate: "Regenerar",
+   btn_dismiss: "Dispensar",
+   btn_all_digests: "Resumos",
+   center_title: "Resumos de canais",
+   center_sub: "Resumos ativos, prontos e recentes por canal",
+   center_empty: "Nenhum resumo ativo ou recente.",
+   status_dialog_sub: "Você pode trocar de canal ou servidor sem interromper.",
+   status_running_hint: "Gerando em segundo plano. Você será notificado quando terminar.",
+   status_timeout: "Tempo limite excedido aguardando a IA.",
+   status_conn_lost: "Conexão com o bridge perdida. Tentando reconectar...",
+   more_suffix: "mais",
+};
+
+const DIGEST_FR: DigestStrings = DigestStrings {
+   generating: "Génération du résumé...",
+   fetching: "Lecture des messages du salon...",
+   ready: "Résumé prêt",
+   failed: "Échec du résumé",
+   cancelled: "Résumé annulé",
+   reconnecting: "Reconnexion au bridge...",
+   already_running: "Un résumé est déjà en cours pour ce salon.",
+   notify_ready_title: "Résumé du salon prêt",
+   notify_ready_body: "Cliquez sur Voir dans le panneau inférieur pour l'ouvrir.",
+   notify_error_title: "Échec du résumé du salon",
+   btn_open: "Voir",
+   btn_retry: "Réessayer",
+   btn_regenerate: "Régénérer",
+   btn_dismiss: "Fermer",
+   btn_all_digests: "Résumés",
+   center_title: "Résumés des salons",
+   center_sub: "Résumés actifs, prêts et récents par salon",
+   center_empty: "Aucun résumé actif ou récent.",
+   status_dialog_sub: "Vous pouvez changer de salon ou de serveur sans interrompre.",
+   status_running_hint: "Génération en arrière-plan. Vous serez notifié dès qu'il sera prêt.",
+   status_timeout: "Délai d'attente de l'IA dépassé.",
+   status_conn_lost: "Connexion au bridge perdue. Nouvelle tentative...",
+   more_suffix: "autres",
+};
+
+pub fn digest_strings(lang_code: &str) -> &'static DigestStrings {
+   let base = lang_code.split('-').next().unwrap_or("en");
+   match base {
+      "es" => &DIGEST_ES,
+      "pt" => &DIGEST_PT,
+      "fr" => &DIGEST_FR,
+      _ => &DIGEST_EN,
    }
 }
 

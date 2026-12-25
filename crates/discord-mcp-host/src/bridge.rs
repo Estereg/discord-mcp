@@ -27,8 +27,9 @@ use crate::ai_runner::{
     list_installed_providers, load_ai_config, run_ai_task, save_ai_config, AiConfig,
 };
 use crate::platform::{
-    allowed_user_dirs, audio_dir, bridge_port, ensure_token, is_snowflake, platform_capabilities,
-    validate_path_inside, video_dir, BRIDGE_VERSION, HOST,
+    allowed_user_dirs, audio_dir, bridge_port, config_dir, ensure_token, is_snowflake,
+    platform_capabilities, validate_path_inside, video_dir, write_secret_file, BRIDGE_VERSION,
+    HOST,
 };
 
 const MAX_EVENTS: usize = 500;
@@ -58,12 +59,23 @@ struct RpcRequestItem {
 #[derive(Clone, Serialize, Deserialize)]
 struct AiTaskRecord {
     id: String,
+    #[serde(default)]
+    kind: String,
     message_id: String,
     channel_id: String,
+    #[serde(default)]
+    channel_name: Option<String>,
     guild_id: Option<String>,
+    #[serde(default)]
+    guild_name: Option<String>,
     author_id: Option<String>,
+    #[serde(default)]
+    message_count: Option<usize>,
+    #[serde(default)]
     original_content: String,
+    #[serde(default)]
     prompt: String,
+    #[serde(default)]
     label_suffix: String,
     status: String,
     provider: Option<String>,
@@ -81,6 +93,7 @@ struct BridgeInner {
     events: VecDeque<Value>,
     voice_states: HashMap<String, Value>,
     ai_tasks: VecDeque<AiTaskRecord>,
+    ai_abort_handles: HashMap<String, tokio::task::AbortHandle>,
     plugin_last_poll: Option<Instant>,
     virtual_mic_id: Option<String>,
 }
@@ -93,19 +106,85 @@ pub struct AppState {
     rpc_notify: Notify,
     events_tx: broadcast::Sender<String>,
     ai_slots: Arc<Semaphore>,
+    digests_path: Option<PathBuf>,
+}
+
+const MAX_PERSISTED_DIGESTS: usize = 30;
+
+fn load_persisted_digests(path: &std::path::Path) -> Vec<AiTaskRecord> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(mut items) = serde_json::from_str::<Vec<AiTaskRecord>>(&raw) else {
+        return Vec::new();
+    };
+    let now = now_ms();
+    let mut changed = false;
+    for item in &mut items {
+        if item.kind.is_empty() {
+            item.kind = "channel_digest".into();
+        }
+        if item.status == "running" {
+            item.status = "error".into();
+            item.error = Some("Interrupted when bridge restarted".into());
+            item.updated_at = now;
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(json) = serde_json::to_string(&items) {
+            write_secret_file(path, &json);
+        }
+    }
+    items
+}
+
+fn persist_channel_digests(path: Option<&std::path::Path>, tasks: &VecDeque<AiTaskRecord>) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut digests: Vec<AiTaskRecord> = tasks
+        .iter()
+        .filter(|t| t.kind == "channel_digest")
+        .cloned()
+        .map(|mut t| {
+            t.original_content.clear();
+            t.prompt.clear();
+            t
+        })
+        .collect();
+    if digests.len() > MAX_PERSISTED_DIGESTS {
+        let drop_n = digests.len() - MAX_PERSISTED_DIGESTS;
+        digests.drain(..drop_n);
+    }
+    if let Ok(json) = serde_json::to_string(&digests) {
+        write_secret_file(path, &json);
+    }
 }
 
 impl AppState {
+    #[cfg(test)]
     fn new(token: String) -> Arc<Self> {
+        Self::new_with_persistence(token, None)
+    }
+
+    fn new_with_persistence(token: String, digests_path: Option<PathBuf>) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(256);
+        let mut inner = BridgeInner::default();
+        if let Some(ref path) = digests_path {
+            for rec in load_persisted_digests(path) {
+                inner.ai_tasks.push_back(rec);
+            }
+        }
         Arc::new(Self {
             token,
             started_at: Instant::now(),
-            inner: Mutex::new(BridgeInner::default()),
+            inner: Mutex::new(inner),
             outbox_notify: Notify::new(),
             rpc_notify: Notify::new(),
             events_tx,
             ai_slots: Arc::new(Semaphore::new(MAX_AI_CONCURRENCY)),
+            digests_path,
         })
     }
 
@@ -273,6 +352,8 @@ struct WaitQuery {
     limit: Option<usize>,
     event: Option<String>,
     status: Option<String>,
+    kind: Option<String>,
+    channel_id: Option<String>,
     guild: Option<String>,
     user: Option<String>,
 }
@@ -774,24 +855,59 @@ async fn post_ai_task(
             .to_owned(),
     };
 
+    let channel_id = body
+        .get("channel_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if !show_note && !channel_id.is_empty() {
+                "channel_digest".into()
+            } else {
+                "message_action".into()
+            }
+        });
+    let channel_name = body
+        .get("channel_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let guild_name = body
+        .get("guild_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let message_count = body
+        .get("message_count")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+
     let task_id = Uuid::new_v4().to_string();
     let now = now_ms();
     let rec = AiTaskRecord {
         id: task_id.clone(),
+        kind: kind.clone(),
         message_id: message_id.clone(),
-        channel_id: body
-            .get("channel_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned(),
+        channel_id: channel_id.clone(),
+        channel_name,
         guild_id: body
             .get("guild_id")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        guild_name,
         author_id: body
             .get("author_id")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        message_count,
         original_content: original_content.clone(),
         prompt: prompt.clone(),
         label_suffix: label_suffix.clone(),
@@ -805,16 +921,37 @@ async fn post_ai_task(
 
     {
         let mut inner = state.inner.lock().await;
+        if kind == "channel_digest" && !channel_id.is_empty() {
+            if let Some(existing) = inner
+                .ai_tasks
+                .iter()
+                .rev()
+                .find(|t| {
+                    t.kind == "channel_digest"
+                        && t.channel_id == channel_id
+                        && t.status == "running"
+                })
+                .cloned()
+            {
+                return Ok(Json(
+                    json!({ "ok": true, "deduplicated": true, "task": existing }),
+                ));
+            }
+        }
         inner.ai_tasks.push_back(rec.clone());
         while inner.ai_tasks.len() > MAX_AI_TASKS {
             inner.ai_tasks.pop_front();
+        }
+        if kind == "channel_digest" {
+            persist_channel_digests(state.digests_path.as_deref(), &inner.ai_tasks);
         }
     }
 
     let st = Arc::clone(&state);
     let tid = task_id.clone();
     let ai_slots = Arc::clone(&state.ai_slots);
-    tokio::spawn(async move {
+    let is_digest = kind == "channel_digest";
+    let handle = tokio::spawn(async move {
         let _slot = ai_slots.acquire_owned().await.ok();
         let res = run_ai_task(&prompt, &original_content, overrides).await;
         let (status, provider_opt, text_opt, err_opt, note_md) = match res {
@@ -832,17 +969,29 @@ async fn post_ai_task(
                 ("error".to_owned(), None, None, Some(e), md)
             }
         };
+        let mut should_notify_note = false;
         {
             let mut inner = st.inner.lock().await;
+            inner.ai_abort_handles.remove(&tid);
             if let Some(t) = inner.ai_tasks.iter_mut().find(|t| t.id == tid) {
-                t.status = status;
-                t.provider = provider_opt;
-                t.result = text_opt;
-                t.error = err_opt;
-                t.updated_at = now_ms();
+                if t.status == "running" {
+                    t.status = status;
+                    t.provider = provider_opt;
+                    t.result = text_opt;
+                    t.error = err_opt;
+                    t.updated_at = now_ms();
+                    if is_digest {
+                        t.original_content.clear();
+                        t.prompt.clear();
+                    }
+                    should_notify_note = show_note;
+                }
+            }
+            if is_digest {
+                persist_channel_digests(st.digests_path.as_deref(), &inner.ai_tasks);
             }
         }
-        if show_note {
+        if should_notify_note {
             let _ = st
                 .call_rpc(
                     "SHOW_MESSAGE_NOTE",
@@ -853,8 +1002,51 @@ async fn post_ai_task(
                 .await;
         }
     });
+    {
+        let mut inner = state.inner.lock().await;
+        let still_running = inner
+            .ai_tasks
+            .iter()
+            .any(|t| t.id == task_id && t.status == "running");
+        if still_running {
+            inner
+                .ai_abort_handles
+                .insert(task_id, handle.abort_handle());
+        }
+    }
 
     Ok(Json(json!({ "ok": true, "task": rec })))
+}
+
+async fn cancel_ai_task(
+    State(state): State<Arc<AppState>>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut inner = state.inner.lock().await;
+    if let Some(handle) = inner.ai_abort_handles.remove(&task_id) {
+        handle.abort();
+    }
+    let Some(idx) = inner.ai_tasks.iter().position(|t| t.id == task_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Task not found" })),
+        ));
+    };
+    let is_digest = inner.ai_tasks[idx].kind == "channel_digest";
+    if inner.ai_tasks[idx].status == "running" {
+        inner.ai_tasks[idx].status = "cancelled".into();
+        inner.ai_tasks[idx].error = Some("Cancelled by user".into());
+        inner.ai_tasks[idx].updated_at = now_ms();
+        if is_digest {
+            inner.ai_tasks[idx].original_content.clear();
+            inner.ai_tasks[idx].prompt.clear();
+        }
+    }
+    let updated = inner.ai_tasks[idx].clone();
+    if is_digest {
+        persist_channel_digests(state.digests_path.as_deref(), &inner.ai_tasks);
+    }
+    Ok(Json(json!({ "ok": true, "task": updated })))
 }
 
 async fn get_ai_task(
@@ -882,6 +1074,8 @@ async fn get_ai_tasks(
         .iter()
         .rev()
         .filter(|t| q.status.as_deref().is_none_or(|s| t.status == s))
+        .filter(|t| q.kind.as_deref().is_none_or(|k| t.kind == k))
+        .filter(|t| q.channel_id.as_deref().is_none_or(|c| t.channel_id == c))
         .take(limit)
         .cloned()
         .collect();
@@ -1565,7 +1759,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/discord/ai-run", post(post_ai_run))
         .route("/discord/scan-guilds", post(post_scan_guilds))
         .route("/discord/ai-tasks", get(get_ai_tasks).post(post_ai_task))
-        .route("/discord/ai-tasks/{id}", get(get_ai_task))
+        .route(
+            "/discord/ai-tasks/{id}",
+            get(get_ai_task).delete(cancel_ai_task),
+        )
+        .route("/discord/ai-tasks/{id}/cancel", post(cancel_ai_task))
         .route("/discord/ai-tasks/{id}/result", post(post_ai_task_result))
         .route("/discord/message-note", post(post_message_note))
         .route("/discord/message-note/{mid}", delete(delete_message_note))
@@ -1591,7 +1789,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 pub async fn run_bridge() -> Result<(), Box<dyn std::error::Error>> {
     let token = ensure_token();
     let port = bridge_port();
-    let state = AppState::new(token);
+    let digests_path = config_dir().join("channel_digests.json");
+    let state = AppState::new_with_persistence(token, Some(digests_path));
     let app = build_router(state);
     let addr: SocketAddr = format!("{HOST}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -1734,5 +1933,89 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.0, StatusCode::GATEWAY_TIMEOUT);
         assert!(state.inner.lock().await.rpc_queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_digest_deduplicates_and_cancels_cleanly() {
+        let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+        let persist =
+            std::env::temp_dir().join(format!("discord-mcp-digests-{}.json", Uuid::new_v4()));
+        let state = AppState::new_with_persistence(token.clone(), Some(persist.clone()));
+        let app = build_router(Arc::clone(&state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Pre-seed a running channel digest to test deduplication and cancellation deterministically.
+        let seeded_id = Uuid::new_v4().to_string();
+        {
+            let mut inner = state.inner.lock().await;
+            inner.ai_tasks.push_back(AiTaskRecord {
+                id: seeded_id.clone(),
+                kind: "channel_digest".into(),
+                message_id: String::new(),
+                channel_id: "123456789012345678".into(),
+                channel_name: Some("general".into()),
+                guild_id: Some("987654321098765432".into()),
+                guild_name: Some("Test Guild".into()),
+                author_id: None,
+                message_count: Some(25),
+                original_content: String::new(),
+                prompt: "Summarize".into(),
+                label_suffix: String::new(),
+                status: "running".into(),
+                provider: None,
+                result: None,
+                error: None,
+                created_at: now_ms(),
+                updated_at: now_ms(),
+            });
+        }
+
+        let client = reqwest::Client::new();
+        let dup_resp = client
+            .post(format!("http://{addr}/discord/ai-tasks"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "kind": "channel_digest",
+                "show_note": false,
+                "channel_id": "123456789012345678",
+                "channel_name": "general",
+                "guild_id": "987654321098765432",
+                "guild_name": "Test Guild",
+                "prompt": "Summarize",
+                "original_content": "hello",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::OK);
+        let dup_json: Value = dup_resp.json().await.unwrap();
+        assert_eq!(dup_json["deduplicated"], true);
+        assert_eq!(dup_json["task"]["id"], seeded_id);
+
+        let cancel_resp = client
+            .post(format!("http://{addr}/discord/ai-tasks/{seeded_id}/cancel"))
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        let cancel_json: Value = cancel_resp.json().await.unwrap();
+        assert_eq!(cancel_json["task"]["status"], "cancelled");
+
+        // Verify persisted recovery marks interrupted running tasks as error on restart.
+        {
+            let mut inner = state.inner.lock().await;
+            inner.ai_tasks[0].status = "running".into();
+            persist_channel_digests(Some(&persist), &inner.ai_tasks);
+        }
+        let recovered = load_persisted_digests(&persist);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].status, "error");
+        let _ = std::fs::remove_file(&persist);
+        srv.abort();
     }
 }

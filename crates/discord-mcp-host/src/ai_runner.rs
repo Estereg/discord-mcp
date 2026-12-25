@@ -827,14 +827,14 @@ async fn run_single(
             .into_owned();
         if mode == "stdin" {
             let args = parse_arg_template(&cfg.custom_args, "", &cfg.default_model);
-            let out = run_exec(&bin, &args, Some(prompt), 60).await?;
+            let out = run_exec(&bin, &args, Some(prompt), 120).await?;
             if out.is_empty() {
                 return Err("custom(stdin): empty output".into());
             }
             return Ok((label, out));
         }
         let args = parse_arg_template(&cfg.custom_args, prompt, &cfg.default_model);
-        let out = run_exec(&bin, &args, None, 60).await?;
+        let out = run_exec(&bin, &args, None, 120).await?;
         if out.is_empty() {
             return Err("custom: empty output".into());
         }
@@ -844,7 +844,7 @@ async fn run_single(
     if provider == "codex" {
         let tmp = env::temp_dir().join(format!("dms-codex-{}.txt", uuid::Uuid::new_v4()));
         let (label, args, stdin_text) = build_cli_invocation("codex", prompt, cfg, Some(&tmp))?;
-        let res = run_exec(&bin, &args, stdin_text.as_deref(), 60).await;
+        let res = run_exec(&bin, &args, stdin_text.as_deref(), 120).await;
         let text = fs::read_to_string(&tmp)
             .ok()
             .map(|s| s.trim().to_owned())
@@ -864,7 +864,7 @@ async fn run_single(
     }
 
     let (label, args, stdin_text) = build_cli_invocation(provider, prompt, cfg, None)?;
-    let out = run_exec(&bin, &args, stdin_text.as_deref(), 60).await?;
+    let out = run_exec(&bin, &args, stdin_text.as_deref(), 120).await?;
     if out.is_empty() {
         return Err(format!("{provider}: empty output"));
     }

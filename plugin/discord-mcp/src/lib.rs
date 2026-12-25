@@ -54,6 +54,9 @@ use sunbird::plugin::{
       Decorator,
       Dialog,
       DialogSize,
+      Frames,
+      Glyph,
+      GlyphArt,
       Image,
       Input,
       InputStyle,
@@ -62,7 +65,11 @@ use sunbird::plugin::{
       MessageAction,
       Mounted,
       Node,
+      Panel,
+      PanelButton,
+      PanelProgress,
       Piece,
+      Progress,
       Rendered,
       Select,
       SelectEntry,
@@ -70,21 +77,24 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
+      UserPanel,
       add_menu_action,
       add_message_action,
       add_message_button,
+      add_user_panel,
       choose,
       copy,
       current_place,
       decorate,
       insert_composer,
+      mount,
       notify,
       open_dialog,
       open_url,
       toast,
    },
 };
-use sunbird_sdk::Decoration;
+use sunbird_sdk::{Decoration, Slot};
 use crate::exports::sunbird::plugin::ui_handler::Event as UiEvent;
 
 const PLUGIN_VERSION: &str = "1.1.0";
@@ -219,6 +229,10 @@ fn active_language() -> &'static Language {
 
 fn t() -> &'static i18n::UiStrings {
    i18n::strings(active_language().code)
+}
+
+fn dt() -> &'static i18n::DigestStrings {
+   i18n::digest_strings(active_language().code)
 }
 
 fn define_settings_page() {
@@ -397,6 +411,7 @@ fn apply_language_globally() {
          held._actions = register_ui_actions();
       }
    });
+   refresh_digest_ui();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -424,10 +439,28 @@ enum Hook {
    ReportDialog,
    ReportCopy,
    ReportClose,
+   ReportRegenerate,
+   DigestTick,
+   ChannelDecorate,
+   HeaderDigestBtn,
+   PanelOpenPrimary,
+   PanelCancelPrimary,
+   PanelRetryPrimary,
+   PanelDismissPrimary,
+   PanelOpenCenter,
+   StatusDialog,
+   StatusCancel,
+   StatusRetry,
+   StatusDismiss,
+   StatusClose,
+   CenterDialog,
+   CenterClose,
+   CenterAction(u16),
    ReportLink(u16),
 }
 
 const REPORT_LINK_BASE: u32 = 1000;
+const CENTER_ACTION_BASE: u32 = 2000;
 
 impl From<Hook> for u32 {
    fn from(h: Hook) -> u32 {
@@ -455,6 +488,23 @@ impl From<Hook> for u32 {
          Hook::ReportDialog => 24,
          Hook::ReportCopy => 25,
          Hook::ReportClose => 26,
+         Hook::ReportRegenerate => 27,
+         Hook::DigestTick => 28,
+         Hook::ChannelDecorate => 29,
+         Hook::HeaderDigestBtn => 30,
+         Hook::PanelOpenPrimary => 31,
+         Hook::PanelCancelPrimary => 32,
+         Hook::PanelRetryPrimary => 33,
+         Hook::PanelDismissPrimary => 34,
+         Hook::PanelOpenCenter => 35,
+         Hook::StatusDialog => 36,
+         Hook::StatusCancel => 37,
+         Hook::StatusRetry => 38,
+         Hook::StatusDismiss => 39,
+         Hook::StatusClose => 40,
+         Hook::CenterDialog => 41,
+         Hook::CenterClose => 42,
+         Hook::CenterAction(idx) => CENTER_ACTION_BASE + u32::from(idx),
          Hook::ReportLink(idx) => REPORT_LINK_BASE + u32::from(idx),
       }
    }
@@ -465,6 +515,9 @@ impl TryFrom<u32> for Hook {
    fn try_from(v: u32) -> Result<Self, ()> {
       if v >= REPORT_LINK_BASE && v < REPORT_LINK_BASE + 512 {
          return Ok(Hook::ReportLink((v - REPORT_LINK_BASE) as u16));
+      }
+      if v >= CENTER_ACTION_BASE && v < CENTER_ACTION_BASE + 256 {
+         return Ok(Hook::CenterAction((v - CENTER_ACTION_BASE) as u16));
       }
       match v {
          2 => Ok(Hook::Sync),
@@ -490,6 +543,22 @@ impl TryFrom<u32> for Hook {
          24 => Ok(Hook::ReportDialog),
          25 => Ok(Hook::ReportCopy),
          26 => Ok(Hook::ReportClose),
+         27 => Ok(Hook::ReportRegenerate),
+         28 => Ok(Hook::DigestTick),
+         29 => Ok(Hook::ChannelDecorate),
+         30 => Ok(Hook::HeaderDigestBtn),
+         31 => Ok(Hook::PanelOpenPrimary),
+         32 => Ok(Hook::PanelCancelPrimary),
+         33 => Ok(Hook::PanelRetryPrimary),
+         34 => Ok(Hook::PanelDismissPrimary),
+         35 => Ok(Hook::PanelOpenCenter),
+         36 => Ok(Hook::StatusDialog),
+         37 => Ok(Hook::StatusCancel),
+         38 => Ok(Hook::StatusRetry),
+         39 => Ok(Hook::StatusDismiss),
+         40 => Ok(Hook::StatusClose),
+         41 => Ok(Hook::CenterDialog),
+         42 => Ok(Hook::CenterClose),
          _ => Err(()),
       }
    }
@@ -519,20 +588,111 @@ struct CustomModalState {
 }
 
 struct ReportModalState {
+   _mounted:   Mounted,
+   body:       String,
+   links:      Vec<String>,
+   channel_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DigestStatus {
+   Fetching,
+   Running,
+   Ready,
+   Error,
+}
+
+struct ChannelDigest {
+   channel_id:    String,
+   channel_name:  String,
+   guild_id:      Option<String>,
+   guild_name:    Option<String>,
+   task_id:       Option<String>,
+   status:        DigestStatus,
+   started_at:    u64,
+   updated_at:    u64,
+   message_count: usize,
+   provider:      Option<String>,
+   result:        Option<String>,
+   error:         Option<String>,
+   entities:      ResolvedEntities,
+   unseen:        bool,
+   reconnecting:  bool,
+   offline_since: Option<u64>,
+   generation:    u64,
+}
+
+impl ChannelDigest {
+   fn location_label(&self) -> String {
+      let ch = if self.channel_name.starts_with('#') || self.channel_name.starts_with("DM") {
+         self.channel_name.clone()
+      } else {
+         format!("#{}", self.channel_name)
+      };
+      match self.guild_name.as_deref().filter(|s| !s.is_empty()) {
+         Some(g) => format!("{ch} · {g}"),
+         None => ch,
+      }
+   }
+
+   fn is_active(&self) -> bool {
+      matches!(self.status, DigestStatus::Fetching | DigestStatus::Running)
+   }
+
+   fn is_panel_visible(&self) -> bool {
+      self.is_active()
+         || matches!(self.status, DigestStatus::Error)
+         || (self.status == DigestStatus::Ready && self.unseen)
+   }
+}
+
+struct HeaderDigestState {
    _mounted: Mounted,
-   body:     String,
-   links:    Vec<String>,
+   button:   Node,
+}
+
+struct StatusModalState {
+   _mounted:      Mounted,
+   channel_id:    String,
+   status_node:   Node,
+   progress_node: Option<Node>,
+}
+
+#[derive(Clone)]
+enum CenterActionKind {
+   Open(String),
+   Cancel(String),
+   Retry(String),
+   Dismiss(String),
+}
+
+struct CenterModalState {
+   _mounted: Mounted,
+   actions:  Vec<CenterActionKind>,
 }
 
 const MAX_NOTES: usize = 120;
+const MAX_DIGESTS: usize = 30;
+const DIGEST_HARD_TIMEOUT_MS: u64 = 150_000;
+const DIGEST_OFFLINE_TIMEOUT_MS: u64 = 90_000;
 
 thread_local! {
    static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
    static NOTES: RefCell<Vec<(Snowflake, String)>> = const { RefCell::new(Vec::new()) };
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static CHANNEL_DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static USER_PANEL: RefCell<Option<UserPanel>> = const { RefCell::new(None) };
+   static HEADER_DIGEST: RefCell<Option<HeaderDigestState>> = const { RefCell::new(None) };
+   static DIGESTS: RefCell<Vec<ChannelDigest>> = const { RefCell::new(Vec::new()) };
+   static DIGEST_GEN: RefCell<u64> = const { RefCell::new(1) };
+   static PANEL_PRIMARY_CHANNEL: RefCell<Option<String>> = const { RefCell::new(None) };
+   static LAST_PLACE_CHANNEL: RefCell<Option<Snowflake>> = const { RefCell::new(None) };
+   static DIGEST_SYNCED: RefCell<bool> = const { RefCell::new(false) };
    static TRANSLATE_MODAL: RefCell<Option<TranslateModalState>> = const { RefCell::new(None) };
    static CUSTOM_MODAL: RefCell<Option<CustomModalState>> = const { RefCell::new(None) };
    static REPORT_MODAL: RefCell<Option<ReportModalState>> = const { RefCell::new(None) };
+   static STATUS_MODAL: RefCell<Option<StatusModalState>> = const { RefCell::new(None) };
+   static CENTER_MODAL: RefCell<Option<CenterModalState>> = const { RefCell::new(None) };
 }
 
 fn migrate_legacy_connection_settings() {
@@ -905,8 +1065,15 @@ fn render_markdown_to_nodes(
    flush_plain(&mut plain_buf, &mut has_content);
 }
 
-fn open_report_dialog(title: String, subtitle: String, body: String, entities: &ResolvedEntities) {
+fn open_report_dialog(
+   title: String,
+   subtitle: String,
+   body: String,
+   entities: &ResolvedEntities,
+   channel_id: Option<String>,
+) {
    let ui = t();
+   let ds = dt();
    let Ok(root) = Node::create(
       Hook::ReportDialog.into(),
       &Component::Column(Stack {
@@ -929,6 +1096,20 @@ fn open_report_dialog(title: String, subtitle: String, body: String, entities: &
    ) else {
       return;
    };
+   if channel_id.is_some() {
+      if let Ok(regen_btn) = Node::create(
+         Hook::ReportRegenerate.into(),
+         &Component::Button(Button {
+            label: ds.btn_regenerate.to_owned(),
+            icon: None,
+            style: ButtonStyle::Secondary,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         footer.insert(&regen_btn, None);
+      }
+   }
    if let Ok(copy_btn) = Node::create(
       Hook::ReportCopy.into(),
       &Component::Button(Button {
@@ -967,6 +1148,7 @@ fn open_report_dialog(title: String, subtitle: String, body: String, entities: &
             _mounted: mounted,
             body,
             links,
+            channel_id,
          });
       });
    }
@@ -1264,15 +1446,836 @@ async fn fetch_channel_messages(
    Ok((out, entities))
 }
 
-async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String, ResolvedEntities), String> {
+async fn lookup_cached_guild_name(id: &str) -> Option<String> {
+   let padded = format!("{id:0>20}");
+   let rows = stores::sql(
+      "SELECT CAST(v AS TEXT) FROM guilds WHERE k = ? LIMIT 1".to_owned(),
+      vec![padded],
+   )
+   .await
+   .ok()?;
+   let cell = rows.rows.first()?.first()?;
+   let text = match cell {
+      stores::Cell::Text(s) => s.as_str(),
+      stores::Cell::Blob(b) => std::str::from_utf8(b).ok()?,
+      _ => return None,
+   };
+   let val: serde_json::Value = serde_json::from_str(text).ok()?;
+   val.get("properties")
+      .and_then(|p| p.get("name"))
+      .and_then(|v| v.as_str())
+      .or_else(|| val.get("name").and_then(|v| v.as_str()))
+      .filter(|s| !s.trim().is_empty())
+      .map(str::to_owned)
+}
+
+async fn resolve_channel_context(channel_id: &str) -> (String, Option<String>, Option<String>) {
+   let (cached_name, cached_guild) = lookup_cached_channel(channel_id).await.unwrap_or((None, None));
+   let guild_id = cached_guild.or_else(|| {
+      let place = current_place();
+      if place.channel.map(|c| c.to_string()).as_deref() == Some(channel_id) {
+         place.guild.map(|g| g.to_string())
+      } else {
+         None
+      }
+   });
+   let guild_name = match guild_id.as_deref() {
+      Some(gid) => lookup_cached_guild_name(gid).await,
+      None => None,
+   };
+   let channel_name = match cached_name {
+      Some(n) => n,
+      None if guild_id.is_none() => format!("DM {channel_id}"),
+      None => channel_id.to_owned(),
+   };
+   (channel_name, guild_id, guild_name)
+}
+
+fn next_digest_gen() -> u64 {
+   DIGEST_GEN.with_borrow_mut(|g| {
+      *g = g.wrapping_add(1).max(1);
+      *g
+   })
+}
+
+fn format_elapsed(ms: u64) -> String {
+   let secs = ms / 1000;
+   format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+fn smooth_digest_progress(elapsed_ms: u64) -> f32 {
+   let secs = (elapsed_ms as f32) / 1000.0;
+   (0.12 + 0.80 * (secs / (secs + 22.0))).clamp(0.12, 0.92)
+}
+
+fn load_dismissed_digest_ids() -> Vec<String> {
+   storage::get("dismissed_digest_ids")
+      .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+      .unwrap_or_default()
+}
+
+fn record_dismissed_digest_id(task_id: &str) {
+   if task_id.is_empty() {
+      return;
+   }
+   let mut list = load_dismissed_digest_ids();
+   if !list.iter().any(|x| x == task_id) {
+      list.push(task_id.to_owned());
+      if list.len() > 60 {
+         let drop_n = list.len() - 60;
+         list.drain(..drop_n);
+      }
+      if let Ok(json) = serde_json::to_string(&list) {
+         let _ = storage::set("dismissed_digest_ids", &json);
+      }
+   }
+}
+
+fn invalidate_channel_decoration(channel_id: &str) {
+   if let Ok(cid) = channel_id.parse::<u64>() {
+      CHANNEL_DECORATOR.with_borrow(|d| {
+         if let Some(dec) = d.as_ref() {
+            dec.invalidate(Some(cid));
+         }
+      });
+   }
+}
+
+fn spinner_glyph_frames() -> Glyph {
+   let mut svgs = Vec::with_capacity(8);
+   for step in 0..8 {
+      let angle = step * 45;
+      svgs.push(format!(
+         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='14' height='14'>\
+          <g transform='rotate({angle} 8 8)'>\
+          <circle cx='8' cy='8' r='5.5' fill='none' stroke='currentColor' stroke-opacity='0.25' stroke-width='2'/>\
+          <path d='M8 2.5 A5.5 5.5 0 0 1 13.5 8' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round'/>\
+          </g></svg>"
+      ));
+   }
+   Glyph {
+      art: GlyphArt::Frames(Frames { svgs, frame_ms: 110 }),
+      color: Some(0xFF5865F2),
+      uri: None,
+   }
+}
+
+fn ready_glyph() -> Glyph {
+   Glyph {
+      art: GlyphArt::Svg(
+         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='14' height='14'>\
+          <circle cx='8' cy='8' r='6.5' fill='currentColor'/>\
+          <path d='M5 8.2 L7.1 10.3 L11.2 5.8' fill='none' stroke='#ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/>\
+          </svg>"
+            .to_owned(),
+      ),
+      color: Some(0xFF23A55A),
+      uri: None,
+   }
+}
+
+fn error_glyph() -> Glyph {
+   Glyph {
+      art: GlyphArt::Svg(
+         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='14' height='14'>\
+          <circle cx='8' cy='8' r='6.5' fill='currentColor'/>\
+          <path d='M8 4.6 V8.6' fill='none' stroke='#ffffff' stroke-width='1.8' stroke-linecap='round'/>\
+          <circle cx='8' cy='11.2' r='1' fill='#ffffff'/>\
+          </svg>"
+            .to_owned(),
+      ),
+      color: Some(0xFFF23F43),
+      uri: None,
+   }
+}
+
+fn render_channel_decoration(channel_id: Snowflake) -> Option<Rendered> {
+   let cid = channel_id.to_string();
+   DIGESTS.with_borrow(|list| {
+      let item = list.iter().find(|d| d.channel_id == cid)?;
+      let glyph = match item.status {
+         DigestStatus::Fetching | DigestStatus::Running => spinner_glyph_frames(),
+         DigestStatus::Ready if item.unseen => ready_glyph(),
+         DigestStatus::Error => error_glyph(),
+         DigestStatus::Ready => return None,
+      };
+      Some(Rendered {
+         pieces: vec![Piece {
+            text: String::new(),
+            color: None,
+            icons: vec![glyph],
+         }],
+         tint: None,
+      })
+   })
+}
+
+fn refresh_digest_ui() {
    let ui = t();
+   let ds = dt();
+   let now = host::now();
+   let current_ch = current_place().channel.map(|c| c.to_string());
+
+   // 1. Update HeaderActions button for the currently viewed channel
+   HEADER_DIGEST.with_borrow(|slot| {
+      if let Some(hdr) = slot.as_ref() {
+         let (label, icon_name, active) = match current_ch.as_deref() {
+            Some(cid) => DIGESTS.with_borrow(|list| {
+               match list.iter().find(|d| d.channel_id == cid) {
+                  Some(d) if d.is_active() => (ds.generating, "Sparkles", true),
+                  Some(d) if d.status == DigestStatus::Ready && d.unseen => (ds.ready, "ListBullets", true),
+                  Some(d) if d.status == DigestStatus::Error => (ds.failed, "ListBullets", true),
+                  _ => (ui.menu_channel_digest, "ListBullets", false),
+               }
+            }),
+            None => (ui.menu_channel_digest, "ListBullets", false),
+         };
+         let _ = hdr.button.update(&Component::Button(Button {
+            label: label.to_owned(),
+            icon: Some(Icon::Mana(icon_name.to_owned())),
+            style: ButtonStyle::Icon,
+            active,
+            disabled: false,
+         }));
+      }
+   });
+
+   // 2. Update persistent UserPanel (visible across all channels/servers)
+   let panel_spec: Option<(String, Panel)> = DIGESTS.with_borrow(|list| {
+      let visible: Vec<&ChannelDigest> = list.iter().filter(|d| d.is_panel_visible()).collect();
+      if visible.is_empty() {
+         return None;
+      }
+      // Prioritize currently viewed channel, then most recent running, then unseen ready, then error.
+      let focal = current_ch
+         .as_deref()
+         .and_then(|cid| visible.iter().copied().find(|d| d.channel_id == cid))
+         .or_else(|| {
+            visible
+               .iter()
+               .copied()
+               .filter(|d| d.is_active())
+               .max_by_key(|d| d.updated_at)
+         })
+         .or_else(|| {
+            visible
+               .iter()
+               .copied()
+               .filter(|d| d.status == DigestStatus::Ready && d.unseen)
+               .max_by_key(|d| d.updated_at)
+         })
+         .or_else(|| visible.iter().copied().max_by_key(|d| d.updated_at))?;
+
+      let other_count = visible.len().saturating_sub(1);
+      let title = match focal.status {
+         DigestStatus::Fetching => ds.fetching.to_owned(),
+         DigestStatus::Running if focal.reconnecting => ds.reconnecting.to_owned(),
+         DigestStatus::Running => ds.generating.to_owned(),
+         DigestStatus::Ready => ds.ready.to_owned(),
+         DigestStatus::Error => ds.failed.to_owned(),
+      };
+      let mut subtitle = focal.location_label();
+      if other_count > 0 {
+         subtitle.push_str(&format!(" (+{other_count} {})", ds.more_suffix));
+      }
+      let elapsed = now.saturating_sub(focal.started_at);
+      let progress = match focal.status {
+         DigestStatus::Fetching => Some(PanelProgress {
+            value: 0.08,
+            start: format_elapsed(elapsed),
+            end: "...".to_owned(),
+         }),
+         DigestStatus::Running => Some(PanelProgress {
+            value: smooth_digest_progress(elapsed),
+            start: format_elapsed(elapsed),
+            end: "IA".to_owned(),
+         }),
+         DigestStatus::Ready => {
+            let dur = focal.updated_at.saturating_sub(focal.started_at);
+            Some(PanelProgress {
+               value: 1.0,
+               start: format_elapsed(dur),
+               end: "OK".to_owned(),
+            })
+         },
+         DigestStatus::Error => None,
+      };
+
+      let mut buttons = Vec::new();
+      match focal.status {
+         DigestStatus::Fetching | DigestStatus::Running => {
+            buttons.push(PanelButton {
+               tag: Hook::PanelOpenPrimary.into(),
+               label: ds.btn_open.to_owned(),
+               icon: None,
+               active: false,
+            });
+            buttons.push(PanelButton {
+               tag: Hook::PanelCancelPrimary.into(),
+               label: ui.btn_cancel.to_owned(),
+               icon: None,
+               active: false,
+            });
+         },
+         DigestStatus::Ready => {
+            buttons.push(PanelButton {
+               tag: Hook::PanelOpenPrimary.into(),
+               label: ds.btn_open.to_owned(),
+               icon: None,
+               active: true,
+            });
+            buttons.push(PanelButton {
+               tag: Hook::PanelDismissPrimary.into(),
+               label: ds.btn_dismiss.to_owned(),
+               icon: None,
+               active: false,
+            });
+         },
+         DigestStatus::Error => {
+            buttons.push(PanelButton {
+               tag: Hook::PanelRetryPrimary.into(),
+               label: ds.btn_retry.to_owned(),
+               icon: None,
+               active: true,
+            });
+            buttons.push(PanelButton {
+               tag: Hook::PanelDismissPrimary.into(),
+               label: ds.btn_dismiss.to_owned(),
+               icon: None,
+               active: false,
+            });
+         },
+      }
+      if other_count > 0 {
+         buttons.push(PanelButton {
+            tag: Hook::PanelOpenCenter.into(),
+            label: format!("{} ({})", ds.btn_all_digests, visible.len()),
+            icon: None,
+            active: false,
+         });
+      }
+
+      Some((
+         focal.channel_id.clone(),
+         Panel {
+            image: None,
+            title,
+            subtitle,
+            progress,
+            buttons,
+         },
+      ))
+   });
+
+   PANEL_PRIMARY_CHANNEL.with_borrow_mut(|slot| {
+      *slot = panel_spec.as_ref().map(|(cid, _)| cid.clone());
+   });
+   USER_PANEL.with_borrow(|slot| {
+      if let Some(up) = slot.as_ref() {
+         up.update(panel_spec.as_ref().map(|(_, p)| p));
+      }
+   });
+
+   // 3. Update live StatusModal if open
+   STATUS_MODAL.with_borrow(|slot| {
+      if let Some(st) = slot.as_ref() {
+         DIGESTS.with_borrow(|list| {
+            if let Some(d) = list.iter().find(|x| x.channel_id == st.channel_id) {
+               let elapsed = now.saturating_sub(d.started_at);
+               let msg = match d.status {
+                  DigestStatus::Fetching => format!("{} ({})", ds.fetching, format_elapsed(elapsed)),
+                  DigestStatus::Running if d.reconnecting => {
+                     format!("{} ({})", ds.reconnecting, format_elapsed(elapsed))
+                  },
+                  DigestStatus::Running => format!("{} ({})", ds.generating, format_elapsed(elapsed)),
+                  DigestStatus::Ready => ds.ready.to_owned(),
+                  DigestStatus::Error => d.error.clone().unwrap_or_else(|| ds.failed.to_owned()),
+               };
+               let _ = st.status_node.update(&Component::Text(Text {
+                  value: msg,
+                  style: TextStyle::Body,
+                  color: None,
+               }));
+               if let Some(pnode) = st.progress_node.as_ref() {
+                  let val = match d.status {
+                     DigestStatus::Fetching => 0.08,
+                     DigestStatus::Running => smooth_digest_progress(elapsed),
+                     DigestStatus::Ready => 1.0,
+                     DigestStatus::Error => 0.0,
+                  };
+                  let _ = pnode.update_progress(&Progress {
+                     value: val,
+                     label: ds.generating.to_owned(),
+                  });
+               }
+            }
+         });
+      }
+   });
+}
+
+fn open_channel_digest_report(channel_id: &str) {
+   let snapshot = DIGESTS.with_borrow_mut(|list| {
+      let item = list.iter_mut().find(|d| d.channel_id == channel_id)?;
+      if item.status != DigestStatus::Ready {
+         return None;
+      }
+      item.unseen = false;
+      let title = item.location_label();
+      let prov = item.provider.as_deref().unwrap_or("AI");
+      let sub = if item.message_count > 0 {
+         format!("{prov} · {} msgs", item.message_count)
+      } else {
+         prov.to_owned()
+      };
+      let body = item.result.clone().unwrap_or_default();
+      let entities = ResolvedEntities {
+         users: item.entities.users.clone(),
+         channels: item.entities.channels.clone(),
+         roles: item.entities.roles.clone(),
+      };
+      Some((title, sub, body, entities))
+   });
+
+   if let Some((title, sub, body, entities)) = snapshot {
+      STATUS_MODAL.with_borrow_mut(|slot| *slot = None);
+      CENTER_MODAL.with_borrow_mut(|slot| *slot = None);
+      invalidate_channel_decoration(channel_id);
+      refresh_digest_ui();
+      open_report_dialog(title, sub, body, &entities, Some(channel_id.to_owned()));
+   }
+}
+
+fn open_digest_status_dialog(channel_id: &str) {
+   let ui = t();
+   let ds = dt();
+   let now = host::now();
+
+   let snapshot = DIGESTS.with_borrow(|list| {
+      let d = list.iter().find(|x| x.channel_id == channel_id)?;
+      Some((
+         d.location_label(),
+         d.status,
+         d.started_at,
+         d.reconnecting,
+         d.error.clone(),
+      ))
+   });
+   let Some((location, status, started_at, reconnecting, error)) = snapshot else {
+      return;
+   };
+   if status == DigestStatus::Ready {
+      open_channel_digest_report(channel_id);
+      return;
+   }
+
+   let Ok(root) = Node::create(
+      Hook::StatusDialog.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+
+   let elapsed = now.saturating_sub(started_at);
+   let status_text = match status {
+      DigestStatus::Fetching => format!("{} ({})", ds.fetching, format_elapsed(elapsed)),
+      DigestStatus::Running if reconnecting => format!("{} ({})", ds.reconnecting, format_elapsed(elapsed)),
+      DigestStatus::Running => format!("{} ({})", ds.generating, format_elapsed(elapsed)),
+      DigestStatus::Error => error.unwrap_or_else(|| ds.failed.to_owned()),
+      DigestStatus::Ready => ds.ready.to_owned(),
+   };
+   let Ok(status_node) = Node::create(
+      Hook::StatusDialog.into(),
+      &Component::Text(Text {
+         value: status_text,
+         style: TextStyle::Body,
+         color: None,
+      }),
+   ) else {
+      return;
+   };
+   root.insert(&status_node, None);
+
+   let mut progress_node = None;
+   if matches!(status, DigestStatus::Fetching | DigestStatus::Running) {
+      let initial_val = if status == DigestStatus::Fetching {
+         0.08
+      } else {
+         smooth_digest_progress(elapsed)
+      };
+      if let Ok(p) = Node::create_progress(
+         Hook::StatusDialog.into(),
+         &Progress {
+            value: initial_val,
+            label: ds.generating.to_owned(),
+         },
+      ) {
+         root.insert(&p, None);
+         progress_node = Some(p);
+      }
+      if let Ok(hint) = Node::create(
+         Hook::StatusDialog.into(),
+         &Component::Text(Text {
+            value: ds.status_running_hint.to_owned(),
+            style: TextStyle::Muted,
+            color: None,
+         }),
+      ) {
+         root.insert(&hint, None);
+      }
+   }
+
+   let Ok(footer) = Node::create(
+      Hook::StatusDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if matches!(status, DigestStatus::Fetching | DigestStatus::Running) {
+      if let Ok(cancel_btn) = Node::create(
+         Hook::StatusCancel.into(),
+         &Component::Button(Button {
+            label: ui.btn_cancel.to_owned(),
+            icon: None,
+            style: ButtonStyle::Danger,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         footer.insert(&cancel_btn, None);
+      }
+      if let Ok(close_btn) = Node::create(
+         Hook::StatusClose.into(),
+         &Component::Button(Button {
+            label: ui.btn_close.to_owned(),
+            icon: None,
+            style: ButtonStyle::Primary,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         footer.insert(&close_btn, None);
+      }
+   } else {
+      if let Ok(dismiss_btn) = Node::create(
+         Hook::StatusDismiss.into(),
+         &Component::Button(Button {
+            label: ds.btn_dismiss.to_owned(),
+            icon: None,
+            style: ButtonStyle::Secondary,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         footer.insert(&dismiss_btn, None);
+      }
+      if let Ok(retry_btn) = Node::create(
+         Hook::StatusRetry.into(),
+         &Component::Button(Button {
+            label: ds.btn_retry.to_owned(),
+            icon: None,
+            style: ButtonStyle::Primary,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         footer.insert(&retry_btn, None);
+      }
+   }
+
+   CENTER_MODAL.with_borrow_mut(|slot| *slot = None);
+   if let Ok(mounted) = open_dialog(
+      &Dialog {
+         title: location,
+         subtitle: Some(ds.status_dialog_sub.to_owned()),
+         size: DialogSize::Small,
+      },
+      &root,
+      Some(&footer),
+   ) {
+      STATUS_MODAL.with_borrow_mut(|slot| {
+         *slot = Some(StatusModalState {
+            _mounted: mounted,
+            channel_id: channel_id.to_owned(),
+            status_node,
+            progress_node,
+         });
+      });
+   }
+}
+
+fn open_digest_center_dialog() {
+   let ui = t();
+   let ds = dt();
+   let now = host::now();
+
+   let Ok(root) = Node::create(
+      Hook::CenterDialog.into(),
+      &Component::Column(Stack {
+         gap: Space::Sm,
+         align: Align::Stretch,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+
+   let mut actions: Vec<CenterActionKind> = Vec::new();
+   let items: Vec<(String, String, DigestStatus, u64, bool, Option<String>, Option<String>)> =
+      DIGESTS.with_borrow(|list| {
+         let mut sorted: Vec<&ChannelDigest> = list.iter().collect();
+         sorted.sort_by_key(|d| std::cmp::Reverse(d.updated_at));
+         sorted
+            .into_iter()
+            .take(15)
+            .map(|d| {
+               (
+                  d.channel_id.clone(),
+                  d.location_label(),
+                  d.status,
+                  d.started_at,
+                  d.reconnecting,
+                  d.provider.clone(),
+                  d.error.clone(),
+               )
+            })
+            .collect()
+      });
+
+   if items.is_empty() {
+      if let Ok(empty) = Node::create(
+         Hook::CenterDialog.into(),
+         &Component::Text(Text {
+            value: ds.center_empty.to_owned(),
+            style: TextStyle::Muted,
+            color: None,
+         }),
+      ) {
+         root.insert(&empty, None);
+      }
+   } else {
+      for (idx, (cid, loc, status, started_at, reconnecting, provider, err)) in items.into_iter().enumerate() {
+         if idx > 0 {
+            if let Ok(div) = Node::create(Hook::CenterDialog.into(), &Component::Divider) {
+               root.insert(&div, None);
+            }
+         }
+         if let Ok(title_node) = Node::create(
+            Hook::CenterDialog.into(),
+            &Component::Text(Text {
+               value: loc,
+               style: TextStyle::Heading,
+               color: None,
+            }),
+         ) {
+            root.insert(&title_node, None);
+         }
+         let elapsed = now.saturating_sub(started_at);
+         let detail = match status {
+            DigestStatus::Fetching => format!("{} ({})", ds.fetching, format_elapsed(elapsed)),
+            DigestStatus::Running if reconnecting => {
+               format!("{} ({})", ds.reconnecting, format_elapsed(elapsed))
+            },
+            DigestStatus::Running => format!("{} ({})", ds.generating, format_elapsed(elapsed)),
+            DigestStatus::Ready => match provider {
+               Some(p) => format!("{} · {p}", ds.ready),
+               None => ds.ready.to_owned(),
+            },
+            DigestStatus::Error => err.unwrap_or_else(|| ds.failed.to_owned()),
+         };
+         if let Ok(det_node) = Node::create(
+            Hook::CenterDialog.into(),
+            &Component::Text(Text {
+               value: detail,
+               style: TextStyle::Muted,
+               color: None,
+            }),
+         ) {
+            root.insert(&det_node, None);
+         }
+
+         if let Ok(row) = Node::create(
+            Hook::CenterDialog.into(),
+            &Component::Row(Stack {
+               gap: Space::Sm,
+               align: Align::Center,
+               wrap: true,
+            }),
+         ) {
+            let mut add_btn = |label: &str, style: ButtonStyle, kind: CenterActionKind| {
+               if actions.len() >= 250 {
+                  return;
+               }
+               let act_idx = actions.len() as u16;
+               actions.push(kind);
+               if let Ok(b) = Node::create(
+                  Hook::CenterAction(act_idx).into(),
+                  &Component::Button(Button {
+                     label: label.to_owned(),
+                     icon: None,
+                     style,
+                     active: false,
+                     disabled: false,
+                  }),
+               ) {
+                  row.insert(&b, None);
+               }
+            };
+
+            match status {
+               DigestStatus::Fetching | DigestStatus::Running => {
+                  add_btn(ds.btn_open, ButtonStyle::Secondary, CenterActionKind::Open(cid.clone()));
+                  add_btn(ui.btn_cancel, ButtonStyle::Danger, CenterActionKind::Cancel(cid));
+               },
+               DigestStatus::Ready => {
+                  add_btn(ds.btn_open, ButtonStyle::Primary, CenterActionKind::Open(cid.clone()));
+                  add_btn(ds.btn_dismiss, ButtonStyle::Ghost, CenterActionKind::Dismiss(cid));
+               },
+               DigestStatus::Error => {
+                  add_btn(ds.btn_retry, ButtonStyle::Primary, CenterActionKind::Retry(cid.clone()));
+                  add_btn(ds.btn_dismiss, ButtonStyle::Ghost, CenterActionKind::Dismiss(cid));
+               },
+            }
+            root.insert(&row, None);
+         }
+      }
+   }
+
+   let Ok(footer) = Node::create(
+      Hook::CenterDialog.into(),
+      &Component::Row(Stack {
+         gap: Space::Sm,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
+   if let Ok(close_btn) = Node::create(
+      Hook::CenterClose.into(),
+      &Component::Button(Button {
+         label: ui.btn_close.to_owned(),
+         icon: None,
+         style: ButtonStyle::Primary,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      footer.insert(&close_btn, None);
+   }
+
+   if let Ok(mounted) = open_dialog(
+      &Dialog {
+         title: ds.center_title.to_owned(),
+         subtitle: Some(ds.center_sub.to_owned()),
+         size: DialogSize::Medium,
+      },
+      &root,
+      Some(&footer),
+   ) {
+      CENTER_MODAL.with_borrow_mut(|slot| {
+         *slot = Some(CenterModalState {
+            _mounted: mounted,
+            actions,
+         });
+      });
+   }
+}
+
+async fn start_channel_digest(channel_id: String) {
+   let ui = t();
+   let ds = dt();
    let lang = active_language();
    let opts = Options::load();
-   if is_channel_blocked(channel_id, &opts.blocked_digest_channels) {
-      return Err(ui.err_channel_blocked.to_owned());
+   if is_channel_blocked(&channel_id, &opts.blocked_digest_channels) {
+      toast(ui.err_channel_blocked);
+      return;
    }
-   // Discord permits up to 100 messages per channel-history request.
-   let (msgs, entities) = fetch_channel_messages(channel_id, opts.digest_limit).await?;
+
+   // Synchronous duplicate-prevention guard BEFORE any `.await`.
+   let already_active = DIGESTS.with_borrow(|list| {
+      list.iter()
+         .any(|d| d.channel_id == channel_id && d.is_active())
+   });
+   if already_active {
+      toast(ds.already_running);
+      open_digest_status_dialog(&channel_id);
+      return;
+   }
+
+   let now = host::now();
+   let seq = next_digest_gen();
+   DIGESTS.with_borrow_mut(|list| {
+      list.retain(|d| d.channel_id != channel_id);
+      list.push(ChannelDigest {
+         channel_id: channel_id.clone(),
+         channel_name: channel_id.clone(),
+         guild_id: None,
+         guild_name: None,
+         task_id: None,
+         status: DigestStatus::Fetching,
+         started_at: now,
+         updated_at: now,
+         message_count: 0,
+         provider: None,
+         result: None,
+         error: None,
+         entities: ResolvedEntities::default(),
+         unseen: false,
+         reconnecting: false,
+         offline_since: None,
+         generation: seq,
+      });
+      if list.len() > MAX_DIGESTS {
+         if let Some(pos) = list.iter().position(|d| !d.is_active()) {
+            list.remove(pos);
+         }
+      }
+   });
+   invalidate_channel_decoration(&channel_id);
+   refresh_digest_ui();
+
+   let (channel_name, guild_id, guild_name) = resolve_channel_context(&channel_id).await;
+   let still_valid = DIGESTS.with_borrow_mut(|list| {
+      let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id && d.generation == seq) else {
+         return false;
+      };
+      item.channel_name = channel_name.clone();
+      item.guild_id = guild_id.clone();
+      item.guild_name = guild_name.clone();
+      item.updated_at = host::now();
+      true
+   });
+   if !still_valid {
+      return;
+   }
+   refresh_digest_ui();
+
+   let fetched = fetch_channel_messages(&channel_id, opts.digest_limit).await;
+   let (msgs, entities) = match fetched {
+      Ok(pair) => pair,
+      Err(err) => {
+         DIGESTS.with_borrow_mut(|list| {
+            if let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id && d.generation == seq) {
+               item.status = DigestStatus::Error;
+               item.error = Some(err.clone());
+               item.updated_at = host::now();
+            }
+         });
+         invalidate_channel_decoration(&channel_id);
+         refresh_digest_ui();
+         return;
+      },
+   };
+
    let mut transcript = String::new();
    let mut kept = 0usize;
    for (date, author, text) in &msgs {
@@ -1288,14 +2291,37 @@ async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String, Resol
       kept += 1;
    }
    if kept == 0 {
-      return Err(ui.err_no_messages.to_owned());
+      DIGESTS.with_borrow_mut(|list| {
+         if let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id && d.generation == seq) {
+            item.status = DigestStatus::Error;
+            item.error = Some(ui.err_no_messages.to_owned());
+            item.updated_at = host::now();
+         }
+      });
+      invalidate_channel_decoration(&channel_id);
+      refresh_digest_ui();
+      return;
    }
-   toast(ui.pending_digest);
+
+   // Abort before submitting to bridge if user cancelled while fetching messages.
+   let still_valid = DIGESTS.with_borrow(|list| {
+      list.iter()
+         .any(|d| d.channel_id == channel_id && d.generation == seq)
+   });
+   if !still_valid {
+      return;
+   }
+
    let prompt = build_channel_digest_prompt(lang);
    let payload = serde_json::json!({
+      "kind": "channel_digest",
       "show_note": false,
       "message_id": "",
       "channel_id": channel_id,
+      "channel_name": channel_name,
+      "guild_id": guild_id,
+      "guild_name": guild_name,
+      "message_count": kept,
       "prompt": prompt,
       "original_content": transcript,
       "provider": opts.ai_provider.trim(),
@@ -1304,37 +2330,409 @@ async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String, Resol
       "custom_args": opts.ai_custom_args,
       "exec_mode": opts.ai_exec_mode.trim(),
    });
-   let raw = bridge_request(http::Method::Post, "/discord/ai-tasks", Some(&payload.to_string())).await?;
-   let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("JSON: {e}"))?;
-   let task_id = val
-      .get("task")
-      .and_then(|t| t.get("id"))
-      .and_then(|v| v.as_str())
-      .ok_or_else(|| "Missing task id from bridge".to_owned())?
-      .to_owned();
 
-   let poll_path = format!("/discord/ai-tasks/{}", url_encode(&task_id));
-   for _ in 0..120 {
-      host::sleep(1000).await;
-      let status_raw = bridge_request(http::Method::Get, &poll_path, None).await?;
-      let status_val: serde_json::Value =
-         serde_json::from_str(&status_raw).map_err(|e| format!("JSON: {e}"))?;
-      let task = status_val.get("task").unwrap_or(&status_val);
-      match task.get("status").and_then(|v| v.as_str()).unwrap_or("") {
-         "done" => {
-            let provider = task.get("provider").and_then(|v| v.as_str()).unwrap_or("AI").to_owned();
-            let text = task.get("result").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-            let sub = format!("{provider} · {kept} msgs");
-            return Ok((sub, text, entities));
-         },
-         "error" => {
-            let err = task.get("error").and_then(|v| v.as_str()).unwrap_or("AI task failed");
-            return Err(err.to_owned());
-         },
-         _ => {},
+   match bridge_request(http::Method::Post, "/discord/ai-tasks", Some(&payload.to_string())).await {
+      Ok(raw) => {
+         let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+         let task_id = parsed
+            .as_ref()
+            .and_then(|v| v.get("task"))
+            .and_then(|t| t.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+         let Some(tid) = task_id else {
+            DIGESTS.with_borrow_mut(|list| {
+               if let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id && d.generation == seq) {
+                  item.status = DigestStatus::Error;
+                  item.error = Some("Missing task id from bridge".to_owned());
+                  item.updated_at = host::now();
+               }
+            });
+            invalidate_channel_decoration(&channel_id);
+            refresh_digest_ui();
+            return;
+         };
+
+         // If user cancelled during the POST flight, cancel the remote task immediately.
+         let still_valid = DIGESTS.with_borrow_mut(|list| {
+            let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id && d.generation == seq) else {
+               return false;
+            };
+            item.task_id = Some(tid.clone());
+            item.status = DigestStatus::Running;
+            item.message_count = kept;
+            item.entities = entities;
+            item.updated_at = host::now();
+            true
+         });
+         if !still_valid {
+            let _ = bridge_request(
+               http::Method::Post,
+               &format!("/discord/ai-tasks/{}/cancel", url_encode(&tid)),
+               None,
+            )
+            .await;
+            return;
+         }
+         invalidate_channel_decoration(&channel_id);
+         refresh_digest_ui();
+      },
+      Err(err) => {
+         DIGESTS.with_borrow_mut(|list| {
+            if let Some(item) = list.iter_mut().find(|d| d.channel_id == channel_id && d.generation == seq) {
+               item.status = DigestStatus::Error;
+               item.error = Some(err.clone());
+               item.updated_at = host::now();
+            }
+         });
+         invalidate_channel_decoration(&channel_id);
+         refresh_digest_ui();
+         toast(truncate_utf8(&format!("{}: {err}", ds.failed), 140));
+      },
+   }
+}
+
+async fn handle_channel_digest_trigger(channel_id: String) {
+   let existing = DIGESTS.with_borrow(|list| {
+      list.iter()
+         .find(|d| d.channel_id == channel_id)
+         .map(|d| d.status)
+   });
+   match existing {
+      Some(DigestStatus::Fetching | DigestStatus::Running) => {
+         open_digest_status_dialog(&channel_id);
+      },
+      Some(DigestStatus::Ready) => {
+         open_channel_digest_report(&channel_id);
+      },
+      Some(DigestStatus::Error) => {
+         open_digest_status_dialog(&channel_id);
+      },
+      None => {
+         start_channel_digest(channel_id).await;
+      },
+   }
+}
+
+async fn cancel_channel_digest(channel_id: &str) {
+   let task_id = DIGESTS.with_borrow_mut(|list| {
+      let pos = list.iter().position(|d| d.channel_id == channel_id)?;
+      let removed = list.remove(pos);
+      removed.task_id
+   });
+   STATUS_MODAL.with_borrow_mut(|slot| {
+      if slot.as_ref().is_some_and(|s| s.channel_id == channel_id) {
+         *slot = None;
+      }
+   });
+   invalidate_channel_decoration(channel_id);
+   refresh_digest_ui();
+   if let Some(tid) = task_id {
+      record_dismissed_digest_id(&tid);
+      let _ = bridge_request(
+         http::Method::Post,
+         &format!("/discord/ai-tasks/{}/cancel", url_encode(&tid)),
+         None,
+      )
+      .await;
+   }
+   toast(dt().cancelled);
+}
+
+fn dismiss_channel_digest(channel_id: &str) {
+   let task_id = DIGESTS.with_borrow_mut(|list| {
+      let pos = list.iter().position(|d| d.channel_id == channel_id)?;
+      let removed = list.remove(pos);
+      removed.task_id
+   });
+   if let Some(tid) = task_id {
+      record_dismissed_digest_id(&tid);
+   }
+   STATUS_MODAL.with_borrow_mut(|slot| {
+      if slot.as_ref().is_some_and(|s| s.channel_id == channel_id) {
+         *slot = None;
+      }
+   });
+   invalidate_channel_decoration(channel_id);
+   refresh_digest_ui();
+}
+
+async fn sync_digests_from_bridge() -> bool {
+   let Ok(raw) = bridge_request(
+      http::Method::Get,
+      "/discord/ai-tasks?kind=channel_digest&limit=30",
+      None,
+   )
+   .await
+   else {
+      return false;
+   };
+   let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+      return false;
+   };
+   let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) else {
+      return true;
+   };
+
+   let dismissed = load_dismissed_digest_ids();
+   let mut invalidated = Vec::new();
+
+   // Tasks come newest-first from the bridge; keep the latest non-dismissed task per channel.
+   for task in tasks {
+      let tid = task.get("id").and_then(|v| v.as_str()).unwrap_or("");
+      let cid = task.get("channel_id").and_then(|v| v.as_str()).unwrap_or("");
+      let status_str = task.get("status").and_then(|v| v.as_str()).unwrap_or("");
+      if tid.is_empty() || cid.is_empty() || status_str == "cancelled" {
+         continue;
+      }
+      if dismissed.iter().any(|x| x == tid) {
+         continue;
+      }
+      let already_has_channel = DIGESTS.with_borrow(|list| list.iter().any(|d| d.channel_id == cid));
+      if already_has_channel {
+         continue;
+      }
+      let status = match status_str {
+         "running" => DigestStatus::Running,
+         "done" => DigestStatus::Ready,
+         "error" => DigestStatus::Error,
+         _ => continue,
+      };
+      let cname = task
+         .get("channel_name")
+         .and_then(|v| v.as_str())
+         .filter(|s| !s.is_empty())
+         .unwrap_or(cid)
+         .to_owned();
+      let gid = task.get("guild_id").and_then(|v| v.as_str()).map(str::to_owned);
+      let gname = task.get("guild_name").and_then(|v| v.as_str()).map(str::to_owned);
+      let created_at = task.get("created_at").and_then(|v| v.as_u64()).unwrap_or_else(host::now);
+      let updated_at = task.get("updated_at").and_then(|v| v.as_u64()).unwrap_or(created_at);
+      let msg_count = task.get("message_count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+      let provider = task.get("provider").and_then(|v| v.as_str()).map(str::to_owned);
+      let result = task.get("result").and_then(|v| v.as_str()).map(str::to_owned);
+      let error = task.get("error").and_then(|v| v.as_str()).map(str::to_owned);
+
+      let seq = next_digest_gen();
+      DIGESTS.with_borrow_mut(|list| {
+         list.push(ChannelDigest {
+            channel_id: cid.to_owned(),
+            channel_name: cname,
+            guild_id: gid,
+            guild_name: gname,
+            task_id: Some(tid.to_owned()),
+            status,
+            started_at: created_at,
+            updated_at,
+            message_count: msg_count,
+            provider,
+            result,
+            error,
+            entities: ResolvedEntities::default(),
+            unseen: status == DigestStatus::Ready,
+            reconnecting: false,
+            offline_since: None,
+            generation: seq,
+         });
+      });
+      invalidated.push(cid.to_owned());
+   }
+
+   for cid in invalidated {
+      invalidate_channel_decoration(&cid);
+   }
+   refresh_digest_ui();
+   true
+}
+
+async fn poll_digests_tick() {
+   let synced = DIGEST_SYNCED.with_borrow(|b| *b);
+   if !synced {
+      if sync_digests_from_bridge().await {
+         DIGEST_SYNCED.with_borrow_mut(|b| *b = true);
       }
    }
-   Err("AI task timed out waiting for result".to_owned())
+
+   let now = host::now();
+   let cur_ch = current_place().channel;
+   let place_changed = LAST_PLACE_CHANNEL.with_borrow_mut(|slot| {
+      if *slot != cur_ch {
+         *slot = cur_ch;
+         true
+      } else {
+         false
+      }
+   });
+
+   let running: Vec<(String, String, u64, u64)> = DIGESTS.with_borrow(|list| {
+      list.iter()
+         .filter(|d| d.status == DigestStatus::Running)
+         .filter_map(|d| Some((d.channel_id.clone(), d.task_id.clone()?, d.generation, d.started_at)))
+         .collect()
+   });
+
+   let ds = dt();
+   let mut needs_ui_refresh = place_changed || !running.is_empty();
+   let mut auto_open_channel: Option<String> = None;
+
+   for (cid, tid, seq, started_at) in running {
+      if now.saturating_sub(started_at) > DIGEST_HARD_TIMEOUT_MS {
+         let _ = bridge_request(
+            http::Method::Post,
+            &format!("/discord/ai-tasks/{}/cancel", url_encode(&tid)),
+            None,
+         )
+         .await;
+         DIGESTS.with_borrow_mut(|list| {
+            if let Some(d) = list.iter_mut().find(|x| x.channel_id == cid && x.generation == seq) {
+               d.status = DigestStatus::Error;
+               d.error = Some(ds.status_timeout.to_owned());
+               d.reconnecting = false;
+               d.updated_at = host::now();
+            }
+         });
+         invalidate_channel_decoration(&cid);
+         needs_ui_refresh = true;
+         continue;
+      }
+
+      let poll_path = format!("/discord/ai-tasks/{}", url_encode(&tid));
+      match bridge_request(http::Method::Get, &poll_path, None).await {
+         Ok(raw) => {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+               continue;
+            };
+            let task = val.get("task").unwrap_or(&val);
+            let status = task.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            match status {
+               "done" => {
+                  let prov = task.get("provider").and_then(|v| v.as_str()).unwrap_or("AI").to_owned();
+                  let text = task.get("result").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                  let mut loc_label = None;
+                  DIGESTS.with_borrow_mut(|list| {
+                     if let Some(d) = list.iter_mut().find(|x| x.channel_id == cid && x.generation == seq) {
+                        d.status = DigestStatus::Ready;
+                        d.provider = Some(prov);
+                        d.result = Some(text);
+                        d.error = None;
+                        d.reconnecting = false;
+                        d.offline_since = None;
+                        d.unseen = true;
+                        d.updated_at = host::now();
+                        loc_label = Some(d.location_label());
+                     }
+                  });
+                  if let Some(loc) = loc_label {
+                     invalidate_channel_decoration(&cid);
+                     needs_ui_refresh = true;
+                     let status_open_for_cid = STATUS_MODAL
+                        .with_borrow(|s| s.as_ref().is_some_and(|st| st.channel_id == cid));
+                     let no_modal_open = REPORT_MODAL.with_borrow(|s| s.is_none())
+                        && STATUS_MODAL.with_borrow(|s| s.is_none())
+                        && CENTER_MODAL.with_borrow(|s| s.is_none())
+                        && TRANSLATE_MODAL.with_borrow(|s| s.is_none())
+                        && CUSTOM_MODAL.with_borrow(|s| s.is_none());
+                     let on_same_channel = current_place().channel.map(|c| c.to_string()).as_deref() == Some(cid.as_str());
+                     if status_open_for_cid || (on_same_channel && no_modal_open) {
+                        auto_open_channel = Some(cid.clone());
+                     } else {
+                        notify(
+                           &format!("{} · {loc}", ds.notify_ready_title),
+                           Some(ds.notify_ready_body),
+                           true,
+                        );
+                     }
+                  }
+               },
+               "error" => {
+                  let err = task
+                     .get("error")
+                     .and_then(|v| v.as_str())
+                     .unwrap_or("AI task failed")
+                     .to_owned();
+                  let mut loc_label = None;
+                  DIGESTS.with_borrow_mut(|list| {
+                     if let Some(d) = list.iter_mut().find(|x| x.channel_id == cid && x.generation == seq) {
+                        d.status = DigestStatus::Error;
+                        d.error = Some(err.clone());
+                        d.reconnecting = false;
+                        d.offline_since = None;
+                        d.updated_at = host::now();
+                        loc_label = Some(d.location_label());
+                     }
+                  });
+                  if let Some(loc) = loc_label {
+                     invalidate_channel_decoration(&cid);
+                     needs_ui_refresh = true;
+                     notify(
+                        &format!("{} · {loc}", ds.notify_error_title),
+                        Some(truncate_utf8(&err, 120)),
+                        false,
+                     );
+                  }
+               },
+               "cancelled" => {
+                  DIGESTS.with_borrow_mut(|list| {
+                     list.retain(|x| !(x.channel_id == cid && x.generation == seq));
+                  });
+                  invalidate_channel_decoration(&cid);
+                  needs_ui_refresh = true;
+               },
+               _ => {
+                  DIGESTS.with_borrow_mut(|list| {
+                     if let Some(d) = list.iter_mut().find(|x| x.channel_id == cid && x.generation == seq) {
+                        if d.reconnecting {
+                           d.reconnecting = false;
+                           d.offline_since = None;
+                           needs_ui_refresh = true;
+                        }
+                     }
+                  });
+               },
+            }
+         },
+         Err(err) => {
+            if err.contains("HTTP 404") {
+               DIGESTS.with_borrow_mut(|list| {
+                  if let Some(d) = list.iter_mut().find(|x| x.channel_id == cid && x.generation == seq) {
+                     d.status = DigestStatus::Error;
+                     d.error = Some(ds.status_conn_lost.to_owned());
+                     d.reconnecting = false;
+                     d.updated_at = host::now();
+                  }
+               });
+               invalidate_channel_decoration(&cid);
+               needs_ui_refresh = true;
+            } else {
+               let mut timed_out_offline = false;
+               DIGESTS.with_borrow_mut(|list| {
+                  if let Some(d) = list.iter_mut().find(|x| x.channel_id == cid && x.generation == seq) {
+                     let since = *d.offline_since.get_or_insert(now);
+                     d.reconnecting = true;
+                     if now.saturating_sub(since) > DIGEST_OFFLINE_TIMEOUT_MS {
+                        d.status = DigestStatus::Error;
+                        d.error = Some(ds.status_conn_lost.to_owned());
+                        d.reconnecting = false;
+                        d.updated_at = host::now();
+                        timed_out_offline = true;
+                     }
+                  }
+               });
+               if timed_out_offline {
+                  invalidate_channel_decoration(&cid);
+               }
+               needs_ui_refresh = true;
+            }
+         },
+      }
+   }
+
+   if needs_ui_refresh {
+      refresh_digest_ui();
+   }
+   if let Some(cid) = auto_open_channel {
+      open_channel_digest_report(&cid);
+   }
 }
 
 fn open_language_picker_dialog() {
@@ -1725,7 +3123,13 @@ async fn open_bridge_status_dialog() {
          format!("Could not reach bridge at {}:\n{e}", opts.bridge_url),
       ),
    };
-   open_report_dialog(ui.s_status_title.to_owned(), sub, body, &ResolvedEntities::default());
+   open_report_dialog(
+      ui.s_status_title.to_owned(),
+      sub,
+      body,
+      &ResolvedEntities::default(),
+      None,
+   );
 }
 
 fn icon_choice(label: &str, mana_icon: &str) -> Choice {
@@ -1824,6 +3228,31 @@ impl Plugin for DiscordMcp {
       if let Ok(dec) = decorate(Hook::NoteDecorate.into(), Decoration::MessageContentMarkup.name(), 0) {
          DECORATOR.with_borrow_mut(|slot| *slot = Some(dec));
       }
+      if let Ok(ch_dec) = decorate(Hook::ChannelDecorate.into(), Decoration::ChannelEnd.name(), 0) {
+         CHANNEL_DECORATOR.with_borrow_mut(|slot| *slot = Some(ch_dec));
+      }
+      if let Ok(panel) = add_user_panel(None) {
+         USER_PANEL.with_borrow_mut(|slot| *slot = Some(panel));
+      }
+      if let Ok(btn) = Node::create(
+         Hook::HeaderDigestBtn.into(),
+         &Component::Button(Button {
+            label: t().menu_channel_digest.to_owned(),
+            icon: Some(Icon::Mana("ListBullets".to_owned())),
+            style: ButtonStyle::Icon,
+            active: false,
+            disabled: false,
+         }),
+      ) {
+         if let Ok(mounted) = mount(Slot::HeaderActions.name(), &btn) {
+            HEADER_DIGEST.with_borrow_mut(|slot| {
+               *slot = Some(HeaderDigestState {
+                  _mounted: mounted,
+                  button: btn,
+               });
+            });
+         }
+      }
 
       HELD.with(|h| {
          *h.borrow_mut() = Some(Held {
@@ -1836,6 +3265,7 @@ impl Plugin for DiscordMcp {
 
       host::defer(Hook::Sync.into(), 0);
       host::defer(Hook::Rpc.into(), 0);
+      host::defer(Hook::DigestTick.into(), 0);
 
       Ok(())
    }
@@ -1853,6 +3283,11 @@ impl Plugin for DiscordMcp {
                host::sleep(1000).await;
             }
             host::defer(Hook::Rpc.into(), 0);
+         },
+         Hook::DigestTick => {
+            poll_digests_tick().await;
+            host::sleep(1000).await;
+            host::defer(Hook::DigestTick.into(), 0);
          },
          _ => {},
       }
@@ -2037,6 +3472,12 @@ impl Plugin for DiscordMcp {
          (Hook::ReportDialog, UiEvent::Dismissed) | (Hook::ReportClose, UiEvent::Press) => {
             REPORT_MODAL.with_borrow_mut(|slot| *slot = None);
          },
+         (Hook::ReportRegenerate, UiEvent::Press) => {
+            let cid = REPORT_MODAL.with_borrow_mut(|slot| slot.take().and_then(|st| st.channel_id));
+            if let Some(channel_id) = cid {
+               start_channel_digest(channel_id).await;
+            }
+         },
          (Hook::ReportCopy, UiEvent::Press) => {
             REPORT_MODAL.with_borrow(|slot| {
                if let Some(st) = slot.as_ref() {
@@ -2053,11 +3494,95 @@ impl Plugin for DiscordMcp {
                let _ = open_url(&u);
             }
          },
+         (Hook::HeaderDigestBtn, UiEvent::Press) => {
+            if let Some(cid) = current_place().channel.map(|c| c.to_string()) {
+               handle_channel_digest_trigger(cid).await;
+            }
+         },
+         (Hook::PanelOpenPrimary, UiEvent::Press) => {
+            let cid = PANEL_PRIMARY_CHANNEL.with_borrow(|s| s.clone());
+            if let Some(channel_id) = cid {
+               handle_channel_digest_trigger(channel_id).await;
+            }
+         },
+         (Hook::PanelCancelPrimary, UiEvent::Press) => {
+            let cid = PANEL_PRIMARY_CHANNEL.with_borrow(|s| s.clone());
+            if let Some(channel_id) = cid {
+               cancel_channel_digest(&channel_id).await;
+            }
+         },
+         (Hook::PanelRetryPrimary, UiEvent::Press) => {
+            let cid = PANEL_PRIMARY_CHANNEL.with_borrow(|s| s.clone());
+            if let Some(channel_id) = cid {
+               start_channel_digest(channel_id).await;
+            }
+         },
+         (Hook::PanelDismissPrimary, UiEvent::Press) => {
+            let cid = PANEL_PRIMARY_CHANNEL.with_borrow(|s| s.clone());
+            if let Some(channel_id) = cid {
+               dismiss_channel_digest(&channel_id);
+            }
+         },
+         (Hook::PanelOpenCenter, UiEvent::Press) => {
+            open_digest_center_dialog();
+         },
+         (Hook::StatusDialog, UiEvent::Dismissed) | (Hook::StatusClose, UiEvent::Press) => {
+            STATUS_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::StatusCancel, UiEvent::Press) => {
+            let cid = STATUS_MODAL.with_borrow(|slot| slot.as_ref().map(|s| s.channel_id.clone()));
+            if let Some(channel_id) = cid {
+               cancel_channel_digest(&channel_id).await;
+            }
+         },
+         (Hook::StatusRetry, UiEvent::Press) => {
+            let cid = STATUS_MODAL.with_borrow_mut(|slot| slot.take().map(|s| s.channel_id));
+            if let Some(channel_id) = cid {
+               start_channel_digest(channel_id).await;
+            }
+         },
+         (Hook::StatusDismiss, UiEvent::Press) => {
+            let cid = STATUS_MODAL.with_borrow(|slot| slot.as_ref().map(|s| s.channel_id.clone()));
+            if let Some(channel_id) = cid {
+               dismiss_channel_digest(&channel_id);
+            }
+         },
+         (Hook::CenterDialog, UiEvent::Dismissed) | (Hook::CenterClose, UiEvent::Press) => {
+            CENTER_MODAL.with_borrow_mut(|slot| *slot = None);
+         },
+         (Hook::CenterAction(idx), UiEvent::Press) => {
+            let act = CENTER_MODAL.with_borrow(|slot| {
+               slot.as_ref().and_then(|st| st.actions.get(usize::from(idx)).cloned())
+            });
+            if let Some(action) = act {
+               match action {
+                  CenterActionKind::Open(cid) => {
+                     CENTER_MODAL.with_borrow_mut(|slot| *slot = None);
+                     handle_channel_digest_trigger(cid).await;
+                  },
+                  CenterActionKind::Cancel(cid) => {
+                     cancel_channel_digest(&cid).await;
+                     open_digest_center_dialog();
+                  },
+                  CenterActionKind::Retry(cid) => {
+                     CENTER_MODAL.with_borrow_mut(|slot| *slot = None);
+                     start_channel_digest(cid).await;
+                  },
+                  CenterActionKind::Dismiss(cid) => {
+                     dismiss_channel_digest(&cid);
+                     open_digest_center_dialog();
+                  },
+               }
+            }
+         },
          _ => {},
       }
    }
 
-   fn render(_tag: Hook, id: Snowflake) -> Option<Rendered> {
+   fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
+      if tag == Hook::ChannelDecorate {
+         return render_channel_decoration(id);
+      }
       NOTES.with_borrow(|notes| {
          notes.iter().find(|(k, _)| *k == id).map(|(_, text)| Rendered {
             pieces: vec![Piece {
@@ -2165,13 +3690,8 @@ impl Plugin for DiscordMcp {
    }
 
    async fn menu_action(tag: Hook, _child: Option<u32>, _target: MenuTarget, id: Snowflake) {
-      let ui = t();
       if tag == Hook::ChannelMenu {
-         let cid = id.to_string();
-         match run_channel_ai_brief(&cid).await {
-            Ok((sub, body, entities)) => open_report_dialog(ui.menu_channel_digest.to_owned(), sub, body, &entities),
-            Err(e) => toast(truncate_utf8(&e, 140)),
-         }
+         handle_channel_digest_trigger(id.to_string()).await;
       }
    }
 
