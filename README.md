@@ -41,7 +41,8 @@ flowchart TD
 
 ## Requirements
 
-- **Host binary**: Rust stable toolchain (Edition 2021) with Cargo.
+- **Prebuilt binary (recommended)**: Linux x86_64 or Windows 10 / 11 x86_64. No Rust toolchain is required to run prebuilt releases.
+- **Building from source**: Rust stable toolchain (Edition 2021) with Cargo.
 - **Sunbird plugin**: Discord Phoenix with Sunbird, a local Sunbird checkout (`plugin-pack`), and the `wasm32-wasip2` Rust target.
 - **Optional media tools**:
   - Linux: `spectacle` for screenshots, `ffmpeg` for audio recording, and `pactl` (PipeWire or PulseAudio) for audio device listing and virtual microphone control.
@@ -49,38 +50,32 @@ flowchart TD
 
 ## Installation
 
+Prebuilt archives with `SHA256SUMS.txt` are published on the [GitHub Releases](https://github.com/Estereg/discord-mcp/releases) page. Both installers verify SHA-256 checksums automatically and fall back to compiling from source when needed.
+
 ### Linux
 
 ```bash
 git clone https://github.com/Estereg/discord-mcp.git
-cd discord-mcp/crates/discord-mcp-host
-cargo build --release --locked
-install -m 755 target/release/discord-mcp ~/.local/bin/discord-mcp
+cd discord-mcp
 
-# Start the localhost bridge on 127.0.0.1:7842
-discord-mcp bridge
+# Install latest prebuilt release (add --systemd to enable background bridge service)
+./scripts/install.sh --systemd
 ```
 
-Optional systemd user service (`~/.config/systemd/user/sunbird-orca-bridge.service`):
-
-```ini
-[Unit]
-Description=discord-mcp Local Bridge (Rust)
-After=default.target
-
-[Service]
-Type=simple
-ExecStart=%h/.local/bin/discord-mcp bridge
-Restart=on-failure
-RestartSec=3
-
-[Install]
-WantedBy=default.target
-```
+Other installer options:
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now sunbird-orca-bridge.service
+# Build from local source instead of downloading a release binary
+./scripts/install.sh --from-source --systemd
+
+# Uninstall the binary and systemd user service (keeps ~/.config/sunbird-orca)
+./scripts/install.sh --uninstall
+```
+
+To run the bridge manually without systemd:
+
+```bash
+discord-mcp bridge
 ```
 
 ### Windows 10 / 11
@@ -88,10 +83,22 @@ systemctl --user enable --now sunbird-orca-bridge.service
 ```powershell
 git clone https://github.com/Estereg/discord-mcp.git
 cd discord-mcp
+
+# Install latest prebuilt release and add %USERPROFILE%\.local\bin to user PATH
 .\scripts\install.ps1
 
 # Start the localhost bridge
 discord-mcp bridge
+```
+
+Other installer options:
+
+```powershell
+# Build locally from source
+.\scripts\install.ps1 -FromSource
+
+# Uninstall the binary (keeps %APPDATA%\sunbird-orca)
+.\scripts\install.ps1 -Uninstall
 ```
 
 ### Build and Install the Sunbird Plugin
@@ -104,10 +111,14 @@ SUNBIRD_REPO=/path/to/sunbird ./scripts/build-plugin.sh --install
 .\scripts\build-plugin.ps1 -SunbirdRepo C:\path\to\sunbird -Install
 ```
 
-Enable **discord-mcp** under Discord Phoenix **Settings > Sunbird**, open **Connection > Configure**, and paste the Bearer token generated at:
+### First-Time Setup in Discord Phoenix
 
-- Linux: `~/.config/sunbird-orca/bridge.token`
-- Windows: `%APPDATA%\sunbird-orca\bridge.token`
+1. Start the bridge (`discord-mcp bridge`, or `systemctl --user status sunbird-orca-bridge.service` on Linux).
+2. Open Discord Phoenix **Settings > Sunbird** and enable **discord-mcp**.
+3. Paste your generated Bearer token into **Bridge Token** (masked on screen and scrubbed from plugin logs):
+   - Linux: `~/.config/sunbird-orca/bridge.token`
+   - Windows: `%APPDATA%\sunbird-orca\bridge.token`
+4. Click **Bridge Status** in Settings to verify `Connected: Yes`.
 
 Optional environment variables (port, token override, config directory, default provider, and custom binary paths) are documented in [`.env.example`](.env.example).
 
@@ -133,7 +144,7 @@ args = ["mcp"]
 
 ### T3 Code
 
-Add to `~/.t3/userdata/settings.json` on Linux (use the installed binary path if not in `PATH`) or `%APPDATA%\T3 Code\settings.json` on Windows:
+Add to `~/.t3/userdata/settings.json` on Linux (use the full binary path if `~/.local/bin` is not in `PATH`) or `%APPDATA%\T3 Code\settings.json` on Windows:
 
 ```json
 {
@@ -166,14 +177,17 @@ All Discord interactions use native hover buttons, context menus, dialogs, and S
 
 ### Settings Page (`Settings > Sunbird > discord-mcp`)
 
+All Settings labels, descriptions, dialogs, and error toasts are localized across **36 native UI language packs** with English fallback for the remaining living languages.
+
 - **AI Provider**: `Auto`, 7 CLI text-completion providers, 10 launch-only Desktop applications, `Orca [CLI]` (informational non-completion entry), and `Custom`.
 - **Model Override**: optional model identifier passed to compatible CLI providers and custom templates.
-- **Language**: searchable picker covering **178 living languages** for AI output and **36 native UI language packs** (English fallback for remaining languages). Internal AI prompts always remain in English while instructing the model to reply in the chosen language.
+- **Language**: searchable picker covering **178 living languages** for AI output and **36 native UI language packs**. Internal AI prompts always remain in English while instructing the model to reply in the chosen language.
 - **Channel summary messages**: choose `25`, `50`, or `100` recent messages for Channel Digest.
-- **Channels excluded from AI summaries**: comma-separated channel IDs blocked from Channel Digest requests.
+- **Excluded channels**: comma-separated channel IDs blocked from both Channel Digest and individual message AI actions.
 - **Hover toggles**: individual switches for Translate, Summarize, and Ask AI buttons.
 - **Custom Executable**: modal for binary path, `{prompt}` / `{model}` argument template, and execution mode (`auto`, `cli`, `stdin`, `desktop`).
-- **Connection**: modal for loopback Bridge URL and Bearer token.
+- **Bridge URL**: validated loopback address (`127.0.0.1` or `localhost` only).
+- **Bridge Token**: masked Sunbird secret setting scrubbed from plugin logs.
 - **Bridge Status**: live dialog displaying plugin version, bridge version, connection state, uptime, active provider and model, language, and buffer counts.
 - **Gateway Event Sync**: switch controlling live forwarding of 52 Gateway events to the bridge.
 
@@ -227,14 +241,14 @@ discord-mcp cli screenshot fullscreen
 
 ### Prompts (2)
 
-- `channel_digest`: structured digest prompt for a channel (`channel_id`, optional `limit`, optional `focus`).
-- `message_analysis`: analysis prompt for a message (`message`, `instruction`).
+- `channel_digest`: structured digest prompt for a channel (`channel_id`, optional `limit`, optional `focus`, optional `language` defaulting to English).
+- `message_analysis`: analysis prompt for a message (`message`, `instruction`, optional `language` defaulting to English).
 
 ## Security
 
 - **No Discord token extraction**: Discord API calls run inside the active Discord Phoenix session through Sunbird.
 - **Loopback-only bridge**: binds exclusively to `127.0.0.1` (default port `7842`). The plugin rejects any non-loopback `bridge_url`, including authority spoofing like `http://localhost:7842@evil.com`.
-- **Constant-time Bearer authentication**: every route except `GET /health` requires a 256-bit random Bearer token verified with `subtle::ConstantTimeEq`. Secret files are written via temporary file replacement with `0600` permissions on Unix and owner-only `icacls` rules on Windows.
+- **Constant-time Bearer authentication**: every route except `GET /health` requires a 256-bit random Bearer token verified with `subtle::ConstantTimeEq`. Secret files are written via temporary file replacement with `0600` permissions on Unix and owner-only `icacls` rules on Windows. In Discord Settings, the token uses Sunbird's masked `Secret` field.
 - **Blocked auth routes**: `/discord/auth/*` and `*/mfa*` passthrough requests return `403 Forbidden`.
 - **Hardened HTTP headers and bounds**: responses set `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, and `X-Frame-Options: DENY`. Request bodies (1 MiB), AI text inputs (256 KiB), uploads (25 MiB), RPC queue (200), outbox (200), and concurrent AI jobs (4) are strictly bounded.
 - **Upload path boundary**: local file uploads normalize and canonicalize paths and reject escapes outside allowed user directories.
@@ -249,7 +263,7 @@ This is an unofficial third-party integration for Discord Phoenix and Sunbird. A
 
 | Component | Linux | Windows 10 / 11 |
 | --- | --- | --- |
-| `discord-mcp` Rust host | Built, tested, and verified live | Built, linted, formatted, and tested in GitHub Actions CI |
+| `discord-mcp` Rust host | Built, tested, and verified live | Built, linted, tested, and packaged in GitHub Actions CI |
 | `discord-mcp.wasm` plugin | Built, ABI-verified, and tested live in Discord Phoenix | Build script supported via PowerShell (requires local Sunbird checkout and live Windows check) |
 | Desktop screenshots (`media_screenshot`) | `spectacle` (KDE Wayland) | PowerShell `System.Drawing` |
 | Audio recording (`media_record_audio`) | `ffmpeg` + PulseAudio / PipeWire (`wav` or `ogg`) | `ffmpeg` DirectShow with explicit `target` device name |
@@ -265,8 +279,8 @@ Manual checks from `crates/discord-mcp-host`:
 
 ```bash
 cargo fmt -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --verbose
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked --verbose
 cargo build --release --locked
 ```
 

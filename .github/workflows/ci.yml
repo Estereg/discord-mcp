@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   rust-host:
     strategy:
@@ -21,18 +25,40 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - name: Lint with clippy
-        working-directory: crates/discord-mcp-host
-        run: cargo clippy --all-targets -- -D warnings
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/discord-mcp-host -> target"
 
       - name: Check formatting
+        if: runner.os == 'Linux'
         working-directory: crates/discord-mcp-host
         run: cargo fmt -- --check
 
+      - name: Lint with clippy
+        working-directory: crates/discord-mcp-host
+        run: cargo clippy --all-targets --locked -- -D warnings
+
       - name: Run unit and integration tests
         working-directory: crates/discord-mcp-host
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
       - name: Build release binary
         working-directory: crates/discord-mcp-host
         run: cargo build --release --locked
+
+  policy-and-scripts:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell scripts syntax
+        run: bash -n scripts/install.sh scripts/build-plugin.sh scripts/test-all.sh
+
+      - name: Check dependency advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: crates/discord-mcp-host/Cargo.toml
+          command: check
+          arguments: --config crates/discord-mcp-host/deny.toml
+          command-arguments: advisories licenses bans sources
