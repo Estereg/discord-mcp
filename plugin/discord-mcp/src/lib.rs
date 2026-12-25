@@ -15,9 +15,14 @@ use languages::{
    find_by_code,
 };
 use util::{
+   collect_mention_ids,
    encode_base64,
+   extract_urls,
    is_channel_blocked,
    is_loopback_url,
+   resolve_discord_syntax,
+   split_bold_lead,
+   strip_inline_markdown,
    truncate_utf8,
    url_encode,
 };
@@ -390,42 +395,72 @@ fn apply_language_globally() {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
 enum Hook {
-   Sync = 2,
-   Rpc = 3,
-   Event = 4,
-   MsgAction = 5,
-   ChannelMenu = 7,
-   AiButton = 9,
-   NoteDecorate = 10,
-   SummarizeButton = 11,
-   TranslateButton = 12,
-   TranslateDialog = 13,
-   TranslateSearch = 14,
-   TranslateSelect = 15,
-   TranslateConfirm = 16,
-   TranslateCancel = 17,
-   CustomDialog = 18,
-   CustomBinInput = 19,
-   CustomArgsInput = 20,
-   CustomModeSelect = 21,
-   CustomSave = 22,
-   CustomCancel = 23,
-   ReportDialog = 24,
-   ReportCopy = 25,
-   ReportClose = 26,
+   Sync,
+   Rpc,
+   Event,
+   MsgAction,
+   ChannelMenu,
+   AiButton,
+   NoteDecorate,
+   SummarizeButton,
+   TranslateButton,
+   TranslateDialog,
+   TranslateSearch,
+   TranslateSelect,
+   TranslateConfirm,
+   TranslateCancel,
+   CustomDialog,
+   CustomBinInput,
+   CustomArgsInput,
+   CustomModeSelect,
+   CustomSave,
+   CustomCancel,
+   ReportDialog,
+   ReportCopy,
+   ReportClose,
+   ReportLink(u16),
 }
+
+const REPORT_LINK_BASE: u32 = 1000;
 
 impl From<Hook> for u32 {
    fn from(h: Hook) -> u32 {
-      h as u32
+      match h {
+         Hook::Sync => 2,
+         Hook::Rpc => 3,
+         Hook::Event => 4,
+         Hook::MsgAction => 5,
+         Hook::ChannelMenu => 7,
+         Hook::AiButton => 9,
+         Hook::NoteDecorate => 10,
+         Hook::SummarizeButton => 11,
+         Hook::TranslateButton => 12,
+         Hook::TranslateDialog => 13,
+         Hook::TranslateSearch => 14,
+         Hook::TranslateSelect => 15,
+         Hook::TranslateConfirm => 16,
+         Hook::TranslateCancel => 17,
+         Hook::CustomDialog => 18,
+         Hook::CustomBinInput => 19,
+         Hook::CustomArgsInput => 20,
+         Hook::CustomModeSelect => 21,
+         Hook::CustomSave => 22,
+         Hook::CustomCancel => 23,
+         Hook::ReportDialog => 24,
+         Hook::ReportCopy => 25,
+         Hook::ReportClose => 26,
+         Hook::ReportLink(idx) => REPORT_LINK_BASE + u32::from(idx),
+      }
    }
 }
 
 impl TryFrom<u32> for Hook {
    type Error = ();
    fn try_from(v: u32) -> Result<Self, ()> {
+      if v >= REPORT_LINK_BASE && v < REPORT_LINK_BASE + 512 {
+         return Ok(Hook::ReportLink((v - REPORT_LINK_BASE) as u16));
+      }
       match v {
          2 => Ok(Hook::Sync),
          3 => Ok(Hook::Rpc),
@@ -481,6 +516,7 @@ struct CustomModalState {
 struct ReportModalState {
    _mounted: Mounted,
    body:     String,
+   links:    Vec<String>,
 }
 
 const MAX_NOTES: usize = 120;
@@ -531,6 +567,223 @@ fn save_last_target_lang(code: &str) {
    }
 }
 
+fn push_report_text(root: &Node, value: String, style: TextStyle) {
+   if value.is_empty() {
+      return;
+   }
+   if let Ok(n) = Node::create(
+      Hook::ReportDialog.into(),
+      &Component::Text(Text { value, style, color: None }),
+   ) {
+      root.insert(&n, None);
+   }
+}
+
+fn push_report_link(root: &Node, links: &mut Vec<String>, label: String, url: String) {
+   if links.len() >= 512 {
+      push_report_text(root, url, TextStyle::Muted);
+      return;
+   }
+   let idx = links.len() as u16;
+   links.push(url);
+   if let Ok(btn) = Node::create(
+      Hook::ReportLink(idx).into(),
+      &Component::Button(Button {
+         label,
+         icon: Some(Icon::Mana("BrowserLink".to_owned())),
+         style: ButtonStyle::Ghost,
+         active: false,
+         disabled: false,
+      }),
+   ) {
+      root.insert(&btn, None);
+   }
+}
+
+fn render_markdown_to_nodes(root: &Node, body: &str, links: &mut Vec<String>) {
+   let offset_secs = i64::from(host::local_offset(host::now()).unwrap_or(0));
+   let normalized = resolve_discord_syntax(body, &[], &[], &[], offset_secs);
+
+   let mut in_code = false;
+   let mut code_buf = String::new();
+   let mut plain_buf = String::new();
+   let mut has_content = false;
+
+   let flush_plain = |buf: &mut String, has_content: &mut bool| {
+      let trimmed = buf.trim();
+      if !trimmed.is_empty() {
+         push_report_text(root, trimmed.to_owned(), TextStyle::Body);
+         *has_content = true;
+      }
+      buf.clear();
+   };
+
+   for raw_line in normalized.lines() {
+      let trimmed = raw_line.trim();
+
+      if trimmed.starts_with("```") {
+         flush_plain(&mut plain_buf, &mut has_content);
+         if in_code {
+            let code = code_buf.trim_end().to_owned();
+            if !code.is_empty() {
+               push_report_text(root, code, TextStyle::Code);
+               has_content = true;
+            }
+            code_buf.clear();
+            in_code = false;
+         } else {
+            in_code = true;
+         }
+         continue;
+      }
+
+      if in_code {
+         if !code_buf.is_empty() {
+            code_buf.push('\n');
+         }
+         code_buf.push_str(raw_line);
+         continue;
+      }
+
+      if trimmed.is_empty() {
+         flush_plain(&mut plain_buf, &mut has_content);
+         continue;
+      }
+
+      if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+         flush_plain(&mut plain_buf, &mut has_content);
+         if has_content {
+            if let Ok(div) = Node::create(Hook::ReportDialog.into(), &Component::Divider) {
+               root.insert(&div, None);
+            }
+         }
+         continue;
+      }
+
+      // Standalone URL line -> clickable button
+      if (trimmed.starts_with("https://") || trimmed.starts_with("http://")) && !trimmed.contains(' ') {
+         flush_plain(&mut plain_buf, &mut has_content);
+         let url = trimmed.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ')' | '>')).to_owned();
+         push_report_link(root, links, url.clone(), url);
+         has_content = true;
+         continue;
+      }
+
+      // Markdown headings: #, ##, ###, ####
+      if let Some(heading_raw) = trimmed
+         .strip_prefix("#### ")
+         .or_else(|| trimmed.strip_prefix("### "))
+         .or_else(|| trimmed.strip_prefix("## "))
+         .or_else(|| trimmed.strip_prefix("# "))
+      {
+         flush_plain(&mut plain_buf, &mut has_content);
+         if has_content {
+            if let Ok(div) = Node::create(Hook::ReportDialog.into(), &Component::Divider) {
+               root.insert(&div, None);
+            }
+         }
+         let clean = strip_inline_markdown(heading_raw.trim());
+         push_report_text(root, clean, TextStyle::Heading);
+         has_content = true;
+         continue;
+      }
+
+      // Blockquote (`> ...`)
+      if let Some(quote_raw) = trimmed.strip_prefix("> ") {
+         flush_plain(&mut plain_buf, &mut has_content);
+         let clean = strip_inline_markdown(quote_raw.trim());
+         push_report_text(root, format!("│ {clean}"), TextStyle::Muted);
+         has_content = true;
+         continue;
+      }
+
+      // Indented sub-bullet (`  - ...` or `  * ...`)
+      let leading_spaces = raw_line.len() - raw_line.trim_start().len();
+      if leading_spaces >= 2 {
+         if let Some(sub_raw) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            flush_plain(&mut plain_buf, &mut has_content);
+            let urls = extract_urls(sub_raw);
+            let clean = strip_inline_markdown(sub_raw.trim());
+            if urls.len() == 1 && clean.trim() == urls[0] {
+               push_report_link(root, links, urls[0].clone(), urls[0].clone());
+            } else {
+               push_report_text(root, format!("    ◦ {clean}"), TextStyle::Muted);
+               for u in urls {
+                  push_report_link(root, links, u.clone(), u);
+               }
+            }
+            has_content = true;
+            continue;
+         }
+      }
+
+      // Top-level bullet (`- ...` or `* ...` or `• ...`)
+      if let Some(item_raw) = trimmed
+         .strip_prefix("- ")
+         .or_else(|| trimmed.strip_prefix("* "))
+         .or_else(|| trimmed.strip_prefix("• "))
+      {
+         flush_plain(&mut plain_buf, &mut has_content);
+         let urls = extract_urls(item_raw);
+         let (lead, rest) = split_bold_lead(item_raw);
+         if let Some(title) = lead {
+            if urls.len() == 1 && (rest.is_empty() || rest == urls[0]) {
+               push_report_link(root, links, title, urls[0].clone());
+            } else {
+               push_report_text(root, format!("• {title}"), TextStyle::Body);
+               if !rest.is_empty() {
+                  push_report_text(root, format!("  {rest}"), TextStyle::Muted);
+               }
+               for u in urls {
+                  push_report_link(root, links, u.clone(), u);
+               }
+            }
+         } else if urls.len() == 1 && rest == urls[0] {
+            push_report_link(root, links, urls[0].clone(), urls[0].clone());
+         } else {
+            push_report_text(root, format!("• {rest}"), TextStyle::Body);
+            for u in urls {
+               push_report_link(root, links, u.clone(), u);
+            }
+         }
+         has_content = true;
+         continue;
+      }
+
+      // Numbered list (`1. ...`)
+      if let Some((num_part, item_raw)) = trimmed.split_once(". ") {
+         if !num_part.is_empty() && num_part.len() <= 3 && num_part.bytes().all(|b| b.is_ascii_digit()) {
+            flush_plain(&mut plain_buf, &mut has_content);
+            let urls = extract_urls(item_raw);
+            let (lead, rest) = split_bold_lead(item_raw);
+            if let Some(title) = lead {
+               push_report_text(root, format!("{num_part}. {title}"), TextStyle::Body);
+               if !rest.is_empty() {
+                  push_report_text(root, format!("   {rest}"), TextStyle::Muted);
+               }
+            } else {
+               push_report_text(root, format!("{num_part}. {rest}"), TextStyle::Body);
+            }
+            for u in urls {
+               push_report_link(root, links, u.clone(), u);
+            }
+            has_content = true;
+            continue;
+         }
+      }
+
+      if !plain_buf.is_empty() {
+         plain_buf.push('\n');
+      }
+      plain_buf.push_str(&strip_inline_markdown(trimmed));
+   }
+
+   if in_code && !code_buf.trim().is_empty() {
+      push_report_text(root, code_buf.trim_end().to_owned(), TextStyle::Code);
+   }
+   flush_plain(&mut plain_buf, &mut has_content);
+}
+
 fn open_report_dialog(title: String, subtitle: String, body: String) {
    let ui = t();
    let Ok(root) = Node::create(
@@ -543,16 +796,8 @@ fn open_report_dialog(title: String, subtitle: String, body: String) {
    ) else {
       return;
    };
-   if let Ok(text_node) = Node::create(
-      Hook::ReportDialog.into(),
-      &Component::Text(Text {
-         value: body.clone(),
-         style: TextStyle::Body,
-         color: None,
-      }),
-   ) {
-      root.insert(&text_node, None);
-   }
+   let mut links = Vec::new();
+   render_markdown_to_nodes(&root, &body, &mut links);
    let Ok(footer) = Node::create(
       Hook::ReportDialog.into(),
       &Component::Row(Stack {
@@ -597,9 +842,31 @@ fn open_report_dialog(title: String, subtitle: String, body: String) {
       Some(&footer),
    ) {
       REPORT_MODAL.with_borrow_mut(|slot| {
-         *slot = Some(ReportModalState { _mounted: mounted, body });
+         *slot = Some(ReportModalState {
+            _mounted: mounted,
+            body,
+            links,
+         });
       });
    }
+}
+
+async fn lookup_cached_name(table: &str, id: &str, keys: &[&str]) -> Option<String> {
+   let query = format!("SELECT CAST(v AS TEXT) FROM {table} WHERE k = ? LIMIT 1");
+   let rows = stores::sql(query, vec![id.to_owned()]).await.ok()?;
+   let cell = rows.rows.first()?.first()?;
+   let text = match cell {
+      stores::Cell::Text(s) => s.as_str(),
+      stores::Cell::Blob(b) => std::str::from_utf8(b).ok()?,
+      _ => return None,
+   };
+   let val: serde_json::Value = serde_json::from_str(text).ok()?;
+   for k in keys {
+      if let Some(name) = val.get(*k).and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+         return Some(name.to_owned());
+      }
+   }
+   None
 }
 
 async fn fetch_channel_messages(channel_id: &str, limit: usize) -> Result<Vec<(String, String, String)>, String> {
@@ -608,8 +875,36 @@ async fn fetch_channel_messages(channel_id: &str, limit: usize) -> Result<Vec<(S
       .map_err(|e| format!("Discord read error: {e:?}"))?;
    let list: Vec<serde_json::Value> =
       serde_json::from_str(&resp.body).map_err(|e| format!("JSON parse error: {e}"))?;
-   let mut out = Vec::with_capacity(list.len());
-   for m in list {
+
+   let mut users: Vec<(String, String)> = Vec::new();
+   fn push_user(users: &mut Vec<(String, String)>, u: &serde_json::Value) {
+      if let Some(id) = u.get("id").and_then(|v| v.as_str()) {
+         if let Some(name) = u
+            .get("global_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| u.get("username").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+         {
+            if !users.iter().any(|(k, _)| k == id) {
+               users.push((id.to_owned(), name.to_owned()));
+            }
+         }
+      }
+   }
+
+   let mut raw_msgs = Vec::with_capacity(list.len());
+   let mut needed_users = Vec::new();
+   let mut needed_channels = Vec::new();
+
+   for m in &list {
+      if let Some(a) = m.get("author") {
+         push_user(&mut users, a);
+      }
+      if let Some(mentions) = m.get("mentions").and_then(|v| v.as_array()) {
+         for u in mentions {
+            push_user(&mut users, u);
+         }
+      }
       let ts = m
          .get("timestamp")
          .and_then(|v| v.as_str())
@@ -622,6 +917,7 @@ async fn fetch_channel_messages(channel_id: &str, limit: usize) -> Result<Vec<(S
          .and_then(|a| {
             a.get("global_name")
                .and_then(|v| v.as_str())
+               .filter(|s| !s.is_empty())
                .or_else(|| a.get("username").and_then(|v| v.as_str()))
          })
          .unwrap_or("user")
@@ -642,9 +938,41 @@ async fn fetch_channel_messages(channel_id: &str, limit: usize) -> Result<Vec<(S
          }
       }
       if !text.trim().is_empty() {
-         out.push((ts, author, text));
+         let (uids, cids) = collect_mention_ids(&text);
+         for id in uids {
+            if !users.iter().any(|(k, _)| k == &id) && !needed_users.iter().any(|k| k == &id) {
+               needed_users.push(id);
+            }
+         }
+         for id in cids {
+            if !needed_channels.iter().any(|k| k == &id) {
+               needed_channels.push(id);
+            }
+         }
+         raw_msgs.push((ts, author, text));
       }
    }
+
+   for uid in needed_users.into_iter().take(20) {
+      if let Some(name) = lookup_cached_name("users", &uid, &["global_name", "username"]).await {
+         users.push((uid, name));
+      }
+   }
+   let mut channels: Vec<(String, String)> = Vec::new();
+   for cid in needed_channels.into_iter().take(20) {
+      if let Some(name) = lookup_cached_name("channels", &cid, &["name"]).await {
+         channels.push((cid, name));
+      }
+   }
+
+   let offset_secs = i64::from(host::local_offset(host::now()).unwrap_or(0));
+   let out = raw_msgs
+      .into_iter()
+      .map(|(ts, author, text)| {
+         let clean = resolve_discord_syntax(&text, &users, &channels, &[], offset_secs);
+         (ts, author, clean)
+      })
+      .collect();
    Ok(out)
 }
 
@@ -677,20 +1005,48 @@ async fn run_channel_ai_brief(channel_id: &str) -> Result<(String, String), Stri
    toast(ui.pending_digest);
    let prompt = build_channel_digest_prompt(lang);
    let payload = serde_json::json!({
+      "show_note": false,
+      "message_id": "",
+      "channel_id": channel_id,
       "prompt": prompt,
-      "content": transcript,
+      "original_content": transcript,
       "provider": opts.ai_provider.trim(),
       "default_model": opts.ai_model.trim(),
       "custom_bin": opts.ai_custom_bin.trim(),
       "custom_args": opts.ai_custom_args,
       "exec_mode": opts.ai_exec_mode.trim(),
    });
-   let raw = bridge_request(http::Method::Post, "/discord/ai-run", Some(&payload.to_string())).await?;
+   let raw = bridge_request(http::Method::Post, "/discord/ai-tasks", Some(&payload.to_string())).await?;
    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("JSON: {e}"))?;
-   let provider = val.get("provider").and_then(|v| v.as_str()).unwrap_or("AI").to_owned();
-   let text = val.get("result").and_then(|v| v.as_str()).unwrap_or("").to_owned();
-   let sub = format!("{provider} · {kept} msgs");
-   Ok((sub, text))
+   let task_id = val
+      .get("task")
+      .and_then(|t| t.get("id"))
+      .and_then(|v| v.as_str())
+      .ok_or_else(|| "Missing task id from bridge".to_owned())?
+      .to_owned();
+
+   let poll_path = format!("/discord/ai-tasks/{}", url_encode(&task_id));
+   for _ in 0..120 {
+      host::sleep(1000).await;
+      let status_raw = bridge_request(http::Method::Get, &poll_path, None).await?;
+      let status_val: serde_json::Value =
+         serde_json::from_str(&status_raw).map_err(|e| format!("JSON: {e}"))?;
+      let task = status_val.get("task").unwrap_or(&status_val);
+      match task.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+         "done" => {
+            let provider = task.get("provider").and_then(|v| v.as_str()).unwrap_or("AI").to_owned();
+            let text = task.get("result").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let sub = format!("{provider} · {kept} msgs");
+            return Ok((sub, text));
+         },
+         "error" => {
+            let err = task.get("error").and_then(|v| v.as_str()).unwrap_or("AI task failed");
+            return Err(err.to_owned());
+         },
+         _ => {},
+      }
+   }
+   Err("AI task timed out waiting for result".to_owned())
 }
 
 fn open_language_picker_dialog() {
@@ -1400,6 +1756,14 @@ impl Plugin for DiscordMcp {
                   toast(t().btn_copy);
                }
             });
+         },
+         (Hook::ReportLink(idx), UiEvent::Press) => {
+            let url = REPORT_MODAL.with_borrow(|slot| {
+               slot.as_ref().and_then(|st| st.links.get(usize::from(idx)).cloned())
+            });
+            if let Some(u) = url {
+               let _ = open_url(&u);
+            }
          },
          _ => {},
       }

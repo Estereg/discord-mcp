@@ -708,6 +708,10 @@ async fn post_ai_task(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let show_note = body
+        .get("show_note")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
     let message_id = body
         .get("message_id")
         .and_then(Value::as_str)
@@ -718,7 +722,7 @@ async fn post_ai_task(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
-    if !is_snowflake(&message_id) || prompt.trim().is_empty() {
+    if (show_note && !is_snowflake(&message_id)) || prompt.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "Missing valid message_id or prompt" })),
@@ -838,17 +842,33 @@ async fn post_ai_task(
                 t.updated_at = now_ms();
             }
         }
-        let _ = st
-            .call_rpc(
-                "SHOW_MESSAGE_NOTE",
-                "/ui/message-note",
-                Some(json!({ "message_id": message_id, "text": note_md })),
-                10_000,
-            )
-            .await;
+        if show_note {
+            let _ = st
+                .call_rpc(
+                    "SHOW_MESSAGE_NOTE",
+                    "/ui/message-note",
+                    Some(json!({ "message_id": message_id, "text": note_md })),
+                    10_000,
+                )
+                .await;
+        }
     });
 
     Ok(Json(json!({ "ok": true, "task": rec })))
+}
+
+async fn get_ai_task(
+    State(state): State<Arc<AppState>>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let inner = state.inner.lock().await;
+    let Some(task) = inner.ai_tasks.iter().find(|t| t.id == task_id).cloned() else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Task not found" })),
+        ));
+    };
+    Ok(Json(json!({ "ok": true, "task": task })))
 }
 
 async fn get_ai_tasks(
@@ -1545,6 +1565,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/discord/ai-run", post(post_ai_run))
         .route("/discord/scan-guilds", post(post_scan_guilds))
         .route("/discord/ai-tasks", get(get_ai_tasks).post(post_ai_task))
+        .route("/discord/ai-tasks/{id}", get(get_ai_task))
         .route("/discord/ai-tasks/{id}/result", post(post_ai_task_result))
         .route("/discord/message-note", post(post_message_note))
         .route("/discord/message-note/{mid}", delete(delete_message_note))
