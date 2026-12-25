@@ -35,7 +35,7 @@ use sunbird::plugin::{
    appearance,
    discord,
    discord_write,
-   entities::{Message, StickerFormat},
+   entities::Message,
    gateway,
    host,
    http,
@@ -1101,9 +1101,12 @@ async fn fetch_channel_messages(
          .unwrap_or("")
          .to_owned();
 
-      // Embeds (title, description, url, image/thumbnail, fields)
+      // Embeds (skip GIF embeds; keep title, description, url, static image/thumbnail, fields)
       if let Some(embeds) = m.get("embeds").and_then(|v| v.as_array()) {
          for e in embeds.iter().take(2) {
+            if e.get("type").and_then(|v| v.as_str()) == Some("gifv") {
+               continue;
+            }
             for k in ["title", "description", "url"] {
                if let Some(s) = e.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                   text.push(' ');
@@ -1120,8 +1123,11 @@ async fn fetch_channel_messages(
                         .or_else(|| obj.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
                   })
                {
-                  text.push(' ');
-                  text.push_str(u);
+                  let lower = u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase();
+                  if !lower.ends_with(".gif") {
+                     text.push(' ');
+                     text.push_str(u);
+                  }
                }
             }
             if let Some(fields) = e.get("fields").and_then(|v| v.as_array()) {
@@ -1136,11 +1142,15 @@ async fn fetch_channel_messages(
          }
       }
 
-      // Attachments (filename + url)
+      // Attachments (images and videos only; skip GIFs)
       if let Some(atts) = m.get("attachments").and_then(|v| v.as_array()) {
          for att in atts.iter().take(3) {
+            let ct = att.get("content_type").and_then(|v| v.as_str()).unwrap_or("");
             let fname = att.get("filename").and_then(|v| v.as_str()).unwrap_or("");
             let furl = att.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if ct == "image/gif" || fname.to_ascii_lowercase().ends_with(".gif") {
+               continue;
+            }
             if !fname.is_empty() {
                text.push_str(&format!(" [Attachment: {fname}]"));
             }
@@ -1178,22 +1188,6 @@ async fn fetch_channel_messages(
                .filter(|s| !s.is_empty())
             {
                text.push_str(&format!(" [Forwarded: {fc}]"));
-            }
-         }
-      }
-
-      // Stickers (include CDN image URL for PNG/APNG/WebP/GIF; Lottie format_type=3 stays name-only)
-      if let Some(stickers) = m.get("sticker_items").and_then(|v| v.as_array()) {
-         for st in stickers.iter().take(2) {
-            let sn = st.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let sid = st.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let fmt = st.get("format_type").and_then(|v| v.as_u64()).unwrap_or(0);
-            if !sn.is_empty() {
-               text.push_str(&format!(" [Sticker: {sn}]"));
-            }
-            if !sid.is_empty() && fmt != 3 {
-               let ext = if fmt == 4 { "gif" } else { "png" };
-               text.push_str(&format!(" https://media.discordapp.net/stickers/{sid}.{ext}"));
             }
          }
       }
@@ -1628,42 +1622,31 @@ fn build_select_entries(query: &str, selected: &str) -> (Vec<SelectEntry>, Strin
    (entries, effective_selected)
 }
 
+/// Collect static image URLs from a message (excluding GIFs, videos, and stickers).
 fn collect_message_image_urls(message: &Message) -> Vec<String> {
    let mut out = Vec::new();
    let mut push = |u: String| {
-      if out.len() < 4 && !u.is_empty() && !out.iter().any(|x| x == &u) {
+      let path_lower = u.split(['?', '#']).next().unwrap_or(&u).to_ascii_lowercase();
+      if out.len() < 4 && !u.is_empty() && !path_lower.ends_with(".gif") && !out.iter().any(|x| x == &u) {
          out.push(u);
       }
    };
    for att in message.attachments() {
       let ct = att.content_type().unwrap_or_default();
-      let url = att.proxy_url().or_else(|| att.url()).unwrap_or_default();
-      if ct.starts_with("image/") {
-         push(url);
-      } else if let Some((preview, _, _)) = media_preview_url(&url) {
-         push(preview);
+      if ct.starts_with("image/") && ct != "image/gif" {
+         if let Some(url) = att.proxy_url().or_else(|| att.url()) {
+            push(url);
+         }
       }
    }
    for emb in message.embeds() {
+      if emb.kind().as_deref() == Some("gifv") {
+         continue;
+      }
       if let Some(m) = emb.image() {
          if let Some(u) = m.proxy_url().or_else(|| m.url()) {
             push(u);
          }
-      } else if let Some(m) = emb.thumbnail() {
-         if let Some(u) = m.proxy_url().or_else(|| m.url()) {
-            push(u);
-         }
-      }
-   }
-   for st in message.sticker_items() {
-      match st.format {
-         StickerFormat::Png | StickerFormat::Apng => {
-            push(format!("https://media.discordapp.net/stickers/{}.png", st.id));
-         },
-         StickerFormat::Gif => {
-            push(format!("https://media.discordapp.net/stickers/{}.gif", st.id));
-         },
-         StickerFormat::Lottie => {},
       }
    }
    for snap in message.snapshots() {
@@ -1957,8 +1940,12 @@ impl Plugin for DiscordMcp {
             return false;
          }
          let has_text = message.content().is_some_and(|c| !c.trim().is_empty());
-         let has_media = !collect_message_image_urls(message).is_empty();
-         if !has_text && !has_media {
+         let visible_content = if tag == Hook::AiButton {
+            has_text || !collect_message_image_urls(message).is_empty()
+         } else {
+            has_text
+         };
+         if !visible_content {
             return false;
          }
          let author_id = message.author().and_then(|u| u.id());
@@ -2147,7 +2134,7 @@ impl Plugin for DiscordMcp {
             guild,
             author,
             content,
-            image_urls,
+            Vec::new(),
             prompt,
             ui.label_summary,
             ui.pending_summarizing,
@@ -2167,7 +2154,7 @@ impl Plugin for DiscordMcp {
             guild,
             author,
             content,
-            image_urls,
+            Vec::new(),
             prompt,
             &format!("{} ({})", ui.label_translation, lang.native),
             &format!("{} {}...", ui.pending_translating, lang.native),
@@ -2201,16 +2188,27 @@ impl Plugin for DiscordMcp {
             };
             i
          };
-         let (prompt, suffix, pending) = match idx {
+         let (prompt, suffix, pending, imgs) = match idx {
             0 => (
                build_translate_prompt(lang),
                format!("{} ({})", ui.label_translation, lang.native),
                format!("{} {}...", ui.pending_translating, lang.native),
+               Vec::new(),
             ),
-            1 => (build_summary_prompt(&content, lang), ui.label_summary.to_owned(), ui.pending_summarizing.to_owned()),
-            _ => (build_explain_prompt(lang), ui.label_explanation.to_owned(), ui.pending_explaining.to_owned()),
+            1 => (
+               build_summary_prompt(&content, lang),
+               ui.label_summary.to_owned(),
+               ui.pending_summarizing.to_owned(),
+               Vec::new(),
+            ),
+            _ => (
+               build_explain_prompt(lang),
+               ui.label_explanation.to_owned(),
+               ui.pending_explaining.to_owned(),
+               image_urls,
+            ),
          };
-         submit_ai_task(mid, channel, guild, author, content, image_urls, prompt, &suffix, &pending).await;
+         submit_ai_task(mid, channel, guild, author, content, imgs, prompt, &suffix, &pending).await;
       }
    }
 

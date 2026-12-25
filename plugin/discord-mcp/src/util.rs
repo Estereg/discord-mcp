@@ -412,27 +412,21 @@ pub fn friendly_link_label(url: &str) -> String {
 }
 
 /// Return an inline `Component::Image` preview `(url, width, height)` ONLY for
-/// Discord CDN/proxy static images or Discord-proxied thumbnails.
-/// External `.gif` URLs (e.g. Tenor) are NOT passed to `Component::Image` because
-/// GPUI's `Img` loader cannot decode remote animated GIFs and would leave a blank box.
+/// Discord CDN/proxy static images and video thumbnails (ignoring GIFs and stickers).
 pub fn media_preview_url(url: &str) -> Option<(String, u32, u32)> {
    let is_discord_cdn = url.starts_with("https://cdn.discordapp.com/")
       || url.starts_with("https://media.discordapp.net/")
       || url.starts_with("https://images-ext-1.discordapp.net/")
       || url.starts_with("https://images-ext-2.discordapp.net/");
-   if !is_discord_cdn {
+   if !is_discord_cdn || url.contains("/stickers/") {
       return None;
    }
    let ext = url_path_ext(url);
-   let is_sticker = url.contains("/stickers/");
    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "avif") {
-      if is_sticker {
-         return Some((url.to_owned(), 128, 128));
-      }
       return Some((url.to_owned(), 360, 200));
    }
-   // Discord media proxy can serve static WebP thumbnails for videos and GIFs on Discord CDN
-   if matches!(ext.as_str(), "mp4" | "mov" | "webm" | "gif") {
+   // Discord media proxy serves static WebP thumbnails for video attachments
+   if matches!(ext.as_str(), "mp4" | "mov" | "webm") {
       let proxied = url.replacen("https://cdn.discordapp.com/", "https://media.discordapp.net/", 1);
       let sep = if proxied.contains('?') { '&' } else { '?' };
       return Some((format!("{proxied}{sep}format=webp&width=640&height=360"), 360, 200));
@@ -677,8 +671,10 @@ mod tests {
       // Duplicate URLs (with/without trailing slash or inside Markdown link) must deduplicate
       let dedup = extract_links("https://axiom.trade/ | [axiom.trade](https://axiom.trade)");
       assert_eq!(dedup.len(), 1);
-      // External Tenor GIFs should not produce blank Component::Image previews
+      // GIFs and stickers are ignored for previews
       assert!(media_preview_url("https://media.tenor.com/abc/8fY4ql0rcw.gif").is_none());
+      assert!(media_preview_url("https://cdn.discordapp.com/attachments/1/2/anim.gif").is_none());
+      assert!(media_preview_url("https://media.discordapp.net/stickers/123.png").is_none());
       // Orphan separators cleaned up
       assert_eq!(strip_bare_urls("| vista previa |"), "vista previa");
    }
