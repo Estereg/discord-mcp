@@ -88,7 +88,8 @@ fn prompt_definitions() -> Vec<Value> {
             "arguments": [
                 { "name": "channel_id", "description": "Discord channel ID", "required": true },
                 { "name": "limit", "description": "Number of messages, up to 100", "required": false },
-                { "name": "focus", "description": "Optional focus such as decisions, tasks, or links", "required": false }
+                { "name": "focus", "description": "Optional focus such as decisions, tasks, or links", "required": false },
+                { "name": "language", "description": "Optional response language (defaults to English)", "required": false }
             ]
         }),
         json!({
@@ -96,7 +97,8 @@ fn prompt_definitions() -> Vec<Value> {
             "description": "Analyze a Discord message for translation, explanation, or summary",
             "arguments": [
                 { "name": "message", "description": "Message text to analyze", "required": true },
-                { "name": "instruction", "description": "Requested operation", "required": true }
+                { "name": "instruction", "description": "Requested operation", "required": true },
+                { "name": "language", "description": "Optional response language (defaults to English)", "required": false }
             ]
         }),
     ]
@@ -145,6 +147,12 @@ async fn read_resource(client: &reqwest::Client, token: &str, uri: &str) -> Resu
 }
 
 fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
+    let language = s(args, "language").trim();
+    let target_lang = if language.is_empty() {
+        "English"
+    } else {
+        language
+    };
     match name {
         "channel_digest" => {
             let channel_id = s(args, "channel_id");
@@ -156,7 +164,7 @@ fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .clamp(1, 100);
-            let focus = s(args, "focus");
+            let focus = s(args, "focus").trim();
             let focus_line = if focus.is_empty() {
                 String::new()
             } else {
@@ -165,7 +173,7 @@ fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(vec![json!({
                 "role": "user",
                 "content": { "type": "text", "text": format!(
-                    "Read the latest {limit} messages from Discord channel {channel_id}, then write a concise digest in Spanish. {focus_line}Include decisions, action items, dates, links, and unresolved questions. Do not invent information."
+                    "Read the latest {limit} messages from Discord channel {channel_id}, then write a concise digest in {target_lang}. {focus_line}Include decisions, action items, dates, links, and unresolved questions. Do not invent information."
                 ) }
             })])
         }
@@ -178,7 +186,7 @@ fn prompt_messages(name: &str, args: &Value) -> Result<Vec<Value>, String> {
             Ok(vec![json!({
                 "role": "user",
                 "content": { "type": "text", "text": format!(
-                    "{instruction}\n\nDiscord message:\n{message}\n\nAnswer in Spanish and preserve links, names, numbers, and uncertainty."
+                    "{instruction}\n\nDiscord message:\n{message}\n\nAnswer in {target_lang} and preserve links, names, numbers, and uncertainty."
                 ) }
             })])
         }
@@ -498,15 +506,37 @@ mod tests {
     fn exposes_resources_and_prompts() {
         assert_eq!(resource_definitions().len(), 3);
         assert_eq!(prompt_definitions().len(), 2);
-        let messages = prompt_messages(
+
+        let default_digest = prompt_messages(
             "channel_digest",
             &json!({ "channel_id": "123", "limit": 100 }),
         )
         .unwrap();
-        assert!(messages[0]["content"]["text"]
+        let default_text = default_digest[0]["content"]["text"].as_str().unwrap();
+        assert!(default_text.contains("123"));
+        assert!(default_text.contains("in English"));
+
+        let custom_digest = prompt_messages(
+            "channel_digest",
+            &json!({ "channel_id": "123", "focus": "deadlines", "language": "Spanish" }),
+        )
+        .unwrap();
+        let custom_text = custom_digest[0]["content"]["text"].as_str().unwrap();
+        assert!(custom_text.contains("in Spanish"));
+        assert!(custom_text.contains("deadlines"));
+
+        let analysis = prompt_messages(
+            "message_analysis",
+            &json!({ "message": "hello", "instruction": "explain", "language": "Japanese" }),
+        )
+        .unwrap();
+        assert!(analysis[0]["content"]["text"]
             .as_str()
             .unwrap()
-            .contains("123"));
+            .contains("Answer in Japanese"));
+
+        assert!(prompt_messages("channel_digest", &json!({})).is_err());
+        assert!(prompt_messages("message_analysis", &json!({ "message": "hi" })).is_err());
     }
 
     #[test]
