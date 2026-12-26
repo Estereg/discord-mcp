@@ -15,7 +15,7 @@ This document lists the exact commands assembled by `discord-mcp` for the provid
 | Antigravity | CLI | `agy --disable-slash-commands --output-format text [--model MODEL] --print <PROMPT>` | [Antigravity CLI reference](https://antigravity.google/docs/cli/reference/) | Official flags reviewed. Live account not tested in CI. |
 | Orca | CLI | Explicitly rejected for text completion | [Orca CLI overview](https://orca.dev/docs/cli/overview) | Rejected with an error explaining that `orca` controls workspaces and terminals rather than text completion. |
 
-All built-in CLI runs execute with the system temporary directory as working directory, enforce a 60-second timeout, kill the child process on timeout or drop, decode output as lossy UTF-8, and reject empty responses.
+All built-in CLI runs execute with the system temporary directory as working directory, enforce a 240-second timeout, kill the child process on timeout or drop, decode output as lossy UTF-8, and reject empty responses.
 
 ## Execution Modes
 

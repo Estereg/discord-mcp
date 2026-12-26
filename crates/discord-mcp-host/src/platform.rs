@@ -19,10 +19,39 @@ pub fn bridge_port() -> u16 {
 }
 
 pub fn bridge_base_url() -> String {
-    env::var("SUNBIRD_ORCA_BRIDGE")
-        .unwrap_or_else(|_| format!("http://{HOST}:{}", bridge_port()))
-        .trim_end_matches('/')
-        .to_owned()
+    let configured = env::var("SUNBIRD_ORCA_BRIDGE").unwrap_or_default();
+    let fallback = format!("http://{HOST}:{}", bridge_port());
+    let candidate = configured.trim().trim_end_matches('/');
+    if candidate.is_empty() || !is_loopback_http_url(candidate) {
+        fallback
+    } else {
+        candidate.to_owned()
+    }
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host != HOST && host != "localhost" {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok()
+        }
+    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -357,6 +386,15 @@ mod tests {
         assert!(is_snowflake("123456789012345678"));
         assert!(!is_snowflake("1234"));
         assert!(!is_snowflake("123456789012345abc"));
+    }
+
+    #[test]
+    fn bridge_url_rejects_remote_hosts() {
+        assert!(is_loopback_http_url("http://127.0.0.1:7842"));
+        assert!(is_loopback_http_url("http://localhost"));
+        assert!(!is_loopback_http_url("https://127.0.0.1:7842"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:7842@evil.example"));
+        assert!(!is_loopback_http_url("http://192.168.1.10:7842"));
     }
 
     #[test]

@@ -109,9 +109,17 @@ install_from_release() {
   curl -fsSL "$base_url/discord-mcp-linux-x86_64.tar.gz" -o "$archive"
   curl -fsSL "$base_url/SHA256SUMS.txt" -o "$checksums"
 
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$tmpdir" && grep 'discord-mcp-linux-x86_64.tar.gz' SHA256SUMS.txt | sha256sum -c -)
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    echo "sha256sum is required to verify the downloaded release" >&2
+    return 1
   fi
+  local expected_line
+  expected_line="$(grep -E '(^|[[:space:]])discord-mcp-linux-x86_64\.tar\.gz$' "$checksums" | head -n 1)"
+  if [ -z "$expected_line" ]; then
+    echo "SHA256SUMS.txt does not contain discord-mcp-linux-x86_64.tar.gz" >&2
+    return 1
+  fi
+  (cd "$tmpdir" && printf '%s\n' "$expected_line" | sha256sum -c -)
 
   tar -xzf "$archive" -C "$tmpdir"
   install -m 755 "$tmpdir/discord-mcp" "$TARGET"

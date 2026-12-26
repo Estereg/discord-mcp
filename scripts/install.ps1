@@ -58,12 +58,13 @@ function Install-FromRelease {
         Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
 
         $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "discord-mcp-windows-x86_64\.zip" } | Select-Object -First 1
-        if ($ExpectedLine) {
-            $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
-            $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
-            if ($ActualHash -ne $ExpectedHash) {
-                throw "SHA-256 mismatch for discord-mcp-windows-x86_64.zip"
-            }
+        if (-not $ExpectedLine) {
+            throw "SHA256SUMS.txt does not contain discord-mcp-windows-x86_64.zip"
+        }
+        $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
+        $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+        if ($ActualHash -ne $ExpectedHash) {
+            throw "SHA-256 mismatch for discord-mcp-windows-x86_64.zip"
         }
 
         Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
