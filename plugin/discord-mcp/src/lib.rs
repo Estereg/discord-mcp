@@ -96,7 +96,6 @@ use sunbird::plugin::{
       Stack,
       Text,
       TextStyle,
-      Toggle,
       UserPanel,
       add_menu_action,
       add_message_action,
@@ -675,7 +674,7 @@ struct ChatPanelUi {
    _mounted:         Mounted,
    location_node:    Node,
    scope_node:       Option<Node>,
-   scope_is_tabs:    bool,
+   context_btn:      Option<Node>,
    messages_col:     Node,
    message_children: Vec<Node>,
    status_node:      Node,
@@ -1961,6 +1960,40 @@ async fn lookup_cached_guild_name(id: &str) -> Option<String> {
       .map(str::to_owned)
 }
 
+async fn resolve_dm_label(channel_id: &str) -> Option<String> {
+   let resp = discord::get(format!("/channels/{channel_id}")).await.ok()?;
+   let val: serde_json::Value = serde_json::from_str(&resp.body).ok()?;
+   if let Some(name) = val
+      .get("name")
+      .and_then(|v| v.as_str())
+      .filter(|s| !s.trim().is_empty())
+   {
+      return Some(name.to_owned());
+   }
+   let names: Vec<String> = val
+      .get("recipients")
+      .and_then(|v| v.as_array())
+      .map(|arr| {
+         arr.iter()
+            .filter_map(|u| {
+               u.get("global_name")
+                  .and_then(|v| v.as_str())
+                  .filter(|s| !s.trim().is_empty())
+                  .or_else(|| u.get("username").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()))
+                  .map(str::to_owned)
+            })
+            .collect()
+      })
+      .unwrap_or_default();
+   if names.len() == 1 {
+      Some(format!("@{}", names[0]))
+   } else if !names.is_empty() {
+      Some(format!("DM · {}", names.join(", ")))
+   } else {
+      None
+   }
+}
+
 async fn resolve_channel_context(channel_id: &str) -> (String, Option<String>, Option<String>) {
    let (cached_name, cached_guild) = lookup_cached_channel(channel_id).await.unwrap_or((None, None));
    let guild_id = cached_guild.or_else(|| {
@@ -1977,7 +2010,9 @@ async fn resolve_channel_context(channel_id: &str) -> (String, Option<String>, O
    };
    let channel_name = match cached_name {
       Some(n) => n,
-      None if guild_id.is_none() => format!("DM {channel_id}"),
+      None if guild_id.is_none() => resolve_dm_label(channel_id)
+         .await
+         .unwrap_or_else(|| format!("DM {channel_id}")),
       None => channel_id.to_owned(),
    };
    (channel_name, guild_id, guild_name)
@@ -3309,7 +3344,7 @@ async fn resolve_active_chat_scope(scope: &str) -> (String, String) {
       return ("global".to_owned(), ct().scope_global.to_owned());
    };
    let (ch_name, _gid, g_name) = resolve_channel_context(&cid).await;
-   let ch = if ch_name.starts_with('#') || ch_name.starts_with("DM") {
+   let ch = if ch_name.starts_with('#') || ch_name.starts_with('@') || ch_name.starts_with("DM") {
       ch_name
    } else {
       format!("#{ch_name}")
@@ -3406,11 +3441,16 @@ fn render_chat_panel_contents() {
             entries: scope_entries,
             selected: Some(st.scope.clone()),
          };
-         if panel.scope_is_tabs {
-            let _ = snode.update_tabs(&sel);
-         } else {
-            let _ = snode.update_segmented(&sel);
-         }
+         let _ = snode.update_tabs(&sel);
+      }
+      if let Some(cbtn) = panel.context_btn.as_ref() {
+         let _ = cbtn.update(&Component::Button(Button {
+            label: cs.toggle_context.to_owned(),
+            icon: None,
+            style: ButtonStyle::Pill,
+            active: st.include_context,
+            disabled: false,
+         }));
       }
 
       for child in panel.message_children.drain(..) {
@@ -3666,8 +3706,8 @@ fn render_chat_panel_contents() {
          let _ = panel.send_btn.update(&Component::Button(Button {
             label: cs.btn_send.to_owned(),
             icon: None,
-            style: ButtonStyle::Primary,
-            active: false,
+            style: ButtonStyle::Pill,
+            active: true,
             disabled: false,
          }));
       }
@@ -3697,74 +3737,76 @@ async fn toggle_or_open_chat_panel() {
       return;
    };
 
-   // Top controls bar: scope selector + clear button
-   let mut scope_node = None;
-   let mut scope_is_tabs = false;
-   if let Ok(top_row) = Node::create(
+   // Compact header controls right inside the floating panel's titlebar
+   let mut context_btn = None;
+   let header_node = Node::create(
       Hook::ChatPanel.into(),
       &Component::Row(Stack {
-         gap: Space::Sm,
+         gap: Space::Xs,
          align: Align::Center,
-         wrap: true,
+         wrap: false,
       }),
-   ) {
-      let sel = Select {
-         entries: vec![
-            SelectEntry {
-               value: "channel".to_owned(),
-               label: cs.scope_channel.to_owned(),
-            },
-            SelectEntry {
-               value: "global".to_owned(),
-               label: cs.scope_global.to_owned(),
-            },
-         ],
-         selected: Some(scope.clone()),
-      };
-      if let Ok(seg) = Node::create_segmented(Hook::ChatScopeSelect.into(), &sel) {
-         top_row.insert(&seg, None);
-         scope_node = Some(seg);
-      } else if let Ok(tabs) = Node::create_tabs(Hook::ChatScopeSelect.into(), &sel) {
-         top_row.insert(&tabs, None);
-         scope_node = Some(tabs);
-         scope_is_tabs = true;
+   )
+   .ok();
+   if let Some(ref hdr) = header_node {
+      if let Ok(cbtn) = Node::create(
+         Hook::ChatContextToggle.into(),
+         &Component::Button(Button {
+            label: cs.toggle_context.to_owned(),
+            icon: None,
+            style: ButtonStyle::Pill,
+            active: include_context,
+            disabled: false,
+         }),
+      ) {
+         hdr.insert(&cbtn, None);
+         context_btn = Some(cbtn);
       }
       if let Ok(clear_btn) = Node::create(
          Hook::ChatClear.into(),
          &Component::Button(Button {
             label: cs.btn_clear.to_owned(),
-            icon: None,
-            style: ButtonStyle::Pill,
+            icon: Some(Icon::Mana("Trash".to_owned())),
+            style: ButtonStyle::Icon,
             active: false,
             disabled: false,
          }),
       ) {
-         top_row.insert(&clear_btn, None);
+         hdr.insert(&clear_btn, None);
       }
-      root.insert(&top_row, None);
+   }
+
+   // Clean single-line underline Tabs (`Chat` | `Global`) + resolved location label
+   let mut scope_node = None;
+   let sel = Select {
+      entries: vec![
+         SelectEntry {
+            value: "channel".to_owned(),
+            label: cs.scope_channel.to_owned(),
+         },
+         SelectEntry {
+            value: "global".to_owned(),
+            label: cs.scope_global.to_owned(),
+         },
+      ],
+      selected: Some(scope.clone()),
+   };
+   if let Ok(tabs) = Node::create_tabs(Hook::ChatScopeSelect.into(), &sel) {
+      root.insert(&tabs, None);
+      scope_node = Some(tabs);
    }
 
    let Ok(location_node) = Node::create(
       Hook::ChatPanel.into(),
       &Component::Text(Text {
          value: location_label.clone(),
-         style: TextStyle::Muted,
+         style: TextStyle::Label,
          color: None,
       }),
    ) else {
       return;
    };
    root.insert(&location_node, None);
-
-   if let Ok(ctx_toggle) = Node::create(
-      Hook::ChatContextToggle.into(),
-      &Component::Toggle(Toggle {
-         label: cs.toggle_context.to_owned(),
-         on: include_context,
-      }),
-   ) {
-      root.insert(&ctx_toggle, None);
-   }
 
    if let Ok(div) = Node::create(Hook::ChatPanel.into(), &Component::Divider) {
       root.insert(&div, None);
@@ -3773,7 +3815,7 @@ async fn toggle_or_open_chat_panel() {
    let Ok(scroll) = Node::create(
       Hook::ChatPanel.into(),
       &Component::Scroll(Scroll {
-         max_height: Some(340),
+         max_height: Some(410),
          columns: 1,
       }),
    ) else {
@@ -3804,6 +3846,17 @@ async fn toggle_or_open_chat_panel() {
    };
    root.insert(&status_node, None);
 
+   // Compact single-line composer bar: Input + compact Send pill beside it
+   let Ok(composer_row) = Node::create(
+      Hook::ChatPanel.into(),
+      &Component::Row(Stack {
+         gap: Space::Xs,
+         align: Align::Center,
+         wrap: false,
+      }),
+   ) else {
+      return;
+   };
    let Ok(input_node) = Node::create(
       Hook::ChatInput.into(),
       &Component::Input(Input {
@@ -3815,21 +3868,21 @@ async fn toggle_or_open_chat_panel() {
    ) else {
       return;
    };
-   root.insert(&input_node, None);
-
    let Ok(send_btn) = Node::create(
       Hook::ChatSend.into(),
       &Component::Button(Button {
          label: cs.btn_send.to_owned(),
          icon: None,
-         style: ButtonStyle::Primary,
-         active: false,
+         style: ButtonStyle::Pill,
+         active: true,
          disabled: false,
       }),
    ) else {
       return;
    };
-   root.insert(&send_btn, None);
+   composer_row.insert(&input_node, None);
+   composer_row.insert(&send_btn, None);
+   root.insert(&composer_row, None);
 
    let look = FloatingPanel {
       at:            None,
@@ -3837,13 +3890,13 @@ async fn toggle_or_open_chat_panel() {
       drag_anywhere: false,
       minimizable:   true,
       closable:      true,
-      max_height:    PanelHeight::Fixed(580.0),
-      width:         PanelWidth::Fixed(460.0),
-      min_width:     Some(380.0),
-      max_width:     Some(640.0),
+      max_height:    PanelHeight::Fixed(620.0),
+      width:         PanelWidth::Fixed(480.0),
+      min_width:     Some(400.0),
+      max_width:     Some(660.0),
    };
 
-   if let Ok(mounted) = open_floating_panel(cs.title, look, &root, None) {
+   if let Ok(mounted) = open_floating_panel(cs.title, look, &root, header_node.as_ref()) {
       ensure_chat_state(|st| {
          st.scope_key = scope_key;
          st.location_label = location_label;
@@ -3853,7 +3906,7 @@ async fn toggle_or_open_chat_panel() {
             _mounted: mounted,
             location_node,
             scope_node,
-            scope_is_tabs,
+            context_btn,
             messages_col,
             message_children: Vec::new(),
             status_node,
@@ -5117,8 +5170,9 @@ impl Plugin for DiscordMcp {
             });
             render_chat_panel_contents();
          },
-         (Hook::ChatContextToggle, UiEvent::Toggled(on)) => {
-            ensure_chat_state(|st| st.include_context = on);
+         (Hook::ChatContextToggle, UiEvent::Press) => {
+            ensure_chat_state(|st| st.include_context = !st.include_context);
+            render_chat_panel_contents();
          },
          (Hook::ChatClear, UiEvent::Press) => {
             let scope_key = ensure_chat_state(|st| {
