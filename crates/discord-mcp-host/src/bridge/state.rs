@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::platform::write_secret_file;
 
+use super::calls::{Call, CallPolicy};
 use super::media::run_cmd;
 
 use super::{now_ms, MAX_AI_CONCURRENCY, MAX_RPC_QUEUE};
@@ -78,6 +79,19 @@ pub(super) struct BridgeInner {
     pub(super) ai_chats: HashMap<String, Vec<AiChatTurn>>,
     pub(super) plugin_last_poll: Option<Instant>,
     pub(super) virtual_mic_id: Option<String>,
+    pub(super) call_policy: CallPolicy,
+    pub(super) call: Option<Call>,
+    pub(super) last_call_end: Option<Instant>,
+}
+
+/// The longest the plugin stays silent while it runs: it polls every 8 seconds.
+const PLUGIN_SILENCE: Duration = Duration::from_secs(20);
+
+impl BridgeInner {
+    pub(super) fn plugin_connected(&self) -> bool {
+        self.plugin_last_poll
+            .is_some_and(|poll| poll.elapsed() < PLUGIN_SILENCE)
+    }
 }
 
 pub struct AppState {

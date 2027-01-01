@@ -224,6 +224,7 @@ pub(super) async fn post_events(
                 }
             }
         }
+        super::calls::note_event(&mut inner, &event_name, ev.get("data"));
         inner.events.push_back(ev);
         while inner.events.len() > MAX_EVENTS {
             inner.events.pop_front();

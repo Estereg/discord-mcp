@@ -1,6 +1,6 @@
 ---
 name: discord-mcp
-description: Control Discord Phoenix via the pure-Rust discord-mcp bridge, the 299-tool stdio or Streamable HTTP MCP server, CLI, and Sunbird WASM plugin without extracting Discord authentication tokens.
+description: Control Discord Phoenix via the pure-Rust discord-mcp bridge, the 303-tool stdio or Streamable HTTP MCP server, CLI, and Sunbird WASM plugin without extracting Discord authentication tokens.
 ---
 
 # `discord-mcp`
@@ -25,3 +25,15 @@ All modes live in a single Rust binary (`discord-mcp`):
 - Messaging and inline notes: `discord-mcp cli send <channel_id> <text...>`, `note <message_id> <text...>`, `toast <text...>`
 - Live state and AI: `discord-mcp cli events`, `voice-states`, `ai-providers`, `ai-tasks`, `scan <query> [limit]`
 - Desktop media: `discord-mcp cli screenshot [fullscreen|activewindow|windowundercursor]`, `audio-devices`, `video-devices`
+
+## DM Calls
+
+`phoenix_start_dm_call` rings a real person. Call it only when the user asked for that call, then:
+
+1. Poll `phoenix_dm_call_status` with the returned `channel_id` until `connected`, or until a final state (`ended`, `declined`, `no_answer`, `failed`).
+2. Play audio with `media_play_to_call` (`file` or `text`).
+3. Always finish with `phoenix_end_dm_call`.
+
+To only leave a message, pass `text` or `file` and `hang_up_after: true` to `phoenix_start_dm_call`, and poll until a final state.
+
+Do not retry a call that was declined or not answered unless the user asks. A 403 means the account or recipient is not configured: report it, do not work around it. Setup: `docs/sunbird-and-plugin.md`.

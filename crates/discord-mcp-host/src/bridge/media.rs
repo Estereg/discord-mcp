@@ -374,6 +374,8 @@ pub(super) async fn virtual_mic_create(
                 "load-module",
                 "module-null-sink",
                 "sink_name=discord_mcp_mic",
+                // PulseAudio would hold the sound back for two seconds.
+                "norewinds=1",
                 "sink_properties=device.description=DiscordMCP_VirtualMic",
             ],
             5000,

@@ -29,11 +29,12 @@ crates/discord-mcp-host/src/
 ├── main.rs                    # CLI argument parsing and subcommand dispatch
 ├── cli.rs                     # Direct bridge CLI subcommands and `doctor` report
 ├── platform/                  # OS paths, secret file I/O, CSPRNG, HTTP, SSRF net filter, SQL check, Sunbird probe
-├── mcp/                       # Stdio transport, JSON-RPC lifecycle, cached 299-tool catalog, toolset filtering
+├── mcp/                       # Stdio transport, JSON-RPC lifecycle, cached 303-tool catalog, toolset filtering
 ├── mcp_http/                  # Streamable HTTP + SSE server and session auth
 ├── phoenix_client/            # Phoenix tool schemas, validation, and RPC/REST/user-client dispatchers
 ├── bridge/                    # Loopback HTTP/SSE server, security middleware, AI task lifecycle, media, Discord proxy
 ├── ai_runner/                 # Local AI CLI and desktop provider adapters, attachments, and subprocess timeouts
+├── speech.rs                  # Local TTS command runner for spoken call messages
 ├── discord_reads.rs           # Shared Phoenix read/write Discord route definitions
 ├── expressions.rs             # Guild emoji and sticker upload validation helpers
 └── resource_subscriptions.rs  # Live MCP resource subscription monitor (`discord://phoenix/events`)
@@ -54,7 +55,7 @@ plugin/discord-mcp/src/
 ├── hooks.rs                   # Sunbird UI hook identifiers
 ├── i18n.rs / i18n_extra.rs    # 36 localized UI string packs
 ├── languages.rs               # 178 living languages catalog and English prompt builders
-├── rpc/                       # 63 client RPC hooks split into host_ui, appearance_audio, and discord_ops
+├── rpc/                       # 63 client RPC hooks (plus `START_CALL` with the `dm-calls` feature) split into host_ui, appearance_audio, and discord_ops
 ├── settings_ui.rs             # Native Discord Settings page integration
 ├── state.rs                   # Plugin thread-local state and caches
 ├── tasks.rs                   # Inline message task submission (Translate, Summarize, Explain)

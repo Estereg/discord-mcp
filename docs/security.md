@@ -27,6 +27,14 @@
 - **Explicit destructive confirmation:** Destructive MCP tools (including `discord_delete`, mutating `discord_rpc`, mutating `phoenix_request_as`, and `phoenix_delete_*` / `phoenix_ban_*` / `phoenix_kick_*`) require `confirm: true` in their arguments and declare `destructiveHint: true` in their MCP annotations.
 - **Release integrity:** Release installers verify `SHA256SUMS.txt` before installing binaries.
 
+## DM Calls
+
+- **Off by default:** `phoenix_start_dm_call` works only with an account in `DISCORD_MCP_CALL_ACCOUNT` and recipients in `DISCORD_MCP_CALL_RECIPIENTS`. The bridge reads both from its own environment, so an MCP client cannot change them.
+- **Checked where it matters:** the bridge checks the confirmation, the recipient, the pause between calls, the account in front, and that the DM holds only that recipient. The plugin checks the account again right before it calls, and Sunbird refuses unless that DM is the one in front.
+- **No side door to the call action:** the plugin's `START_CALL` is not an allowed client action, so `/discord/client/{action}` and `/discord/rpc` answer 403 for it.
+- **Playback stays in its folder:** `media_play_to_call` and the `file` of `phoenix_start_dm_call` are read only from the call audio folder, play only while a call is connected, and are refused when the virtual microphone is missing instead of using your speakers.
+- **Limits:** the recipient list covers only these tools. `phoenix_ring_dm_call`, `discord_rpc`, and the REST passthrough can still ring people in a call that already exists. A bridge that is killed cannot hang up, so the call lasts until someone leaves it. When Discord or its plugin stops answering for 20 seconds, the bridge ends the call and has the account leave as soon as the plugin is back, unless Discord reported it in another channel. A move made while the plugin was gone is not reported. If the recipient is already waiting in the DM's call, the bridge does not count that as an answer: the call fails after 15 seconds and your account leaves.
+
 ## Policy Notice
 
 `discord-mcp` is an unofficial client bridge for Discord Phoenix. Automating regular user accounts may violate [Discord's policy on automated user accounts](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots). Use only where permitted.

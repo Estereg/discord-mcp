@@ -121,6 +121,7 @@ pub(super) fn bridge_tool_request(
         "role_id",
         "source_channel_id",
         "source_guild_id",
+        "recipient_id",
     ] {
         if let Some(val) = a.get(key).filter(|v| !v.is_null()) {
             let Some(id) = val.as_str().filter(|v| crate::platform::is_snowflake(v)) else {
@@ -435,6 +436,28 @@ pub(super) fn bridge_tool_request(
             Method::POST,
             "/audio/record".into(),
             Some(a.clone()),
+            BridgeWrap::Raw,
+        )),
+        "media_play_to_call" => Ok((
+            Method::POST,
+            "/audio/play-to-call".into(),
+            Some(a.clone()),
+            BridgeWrap::Raw,
+        )),
+        "phoenix_start_dm_call" => Ok((
+            Method::POST,
+            "/discord/calls".into(),
+            Some(a.clone()),
+            BridgeWrap::Raw,
+        )),
+        "phoenix_dm_call_status" | "phoenix_end_dm_call" => Ok((
+            if name == "phoenix_end_dm_call" {
+                Method::DELETE
+            } else {
+                Method::GET
+            },
+            format!("/discord/calls/{}", s(a, "channel_id")),
+            None,
             BridgeWrap::Raw,
         )),
         "media_screenshot" => Ok((

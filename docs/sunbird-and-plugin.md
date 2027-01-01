@@ -8,7 +8,7 @@
 
 | Capability | Official Sunbird (`sunbird-tools/sunbird`) | Enhanced Fork (`Estereg/sunbird`, [PR #1181](https://github.com/sunbird-tools/sunbird/pull/1181)) |
 | :--- | :--- | :--- |
-| All 299 Phoenix MCP tools, 63 RPC hooks, 60 Gateway events, SQLite cache | Full support | Full support |
+| All 303 Phoenix MCP tools, 63 RPC hooks, 60 Gateway events, SQLite cache | Full support | Full support |
 | Inline hover actions (`Translate`, `Summarize`, `Ask AI`) and Channel Digest | Full support | Full support |
 | AI Assistant panel layout | Floating window (`560x640`, bounded scroll) | Full-height right-docked resizable sidebar (`app-body` displacement) plus Float toggle |
 | Composer submission | **Send** button and `Ctrl+Enter` | **Send** button, bare `Enter` submit (`Shift+Enter` for newline), and monotonic `set-input` sync |
@@ -82,6 +82,50 @@ cp -f target/release/libphoenix.dylib "$HOME/Library/Application Support/Sunbird
 ```
 
 Disable **Auto-Update** under **Settings > Sunbird > Updater** (or set `auto_update=false` in `launcher.conf`) so the launcher keeps your fork build. Once PR #1181 merges, official Sunbird releases will enable these capabilities automatically.
+
+## DM Calls
+
+An MCP client can ring one allowed person in a one-to-one DM, follow the call, play audio into it, and hang up. Calls are off until you set both an account and a recipient.
+
+### 1. Build the Plugin With Call Support
+
+Calls need a Sunbird with the `start-call` function in `wit/discord.wit`. The build scripts look for it and print `DM calls: on` or `DM calls: off`. Sunbird refuses to load a plugin that imports a function it does not have, so build the plugin against the same Sunbird that runs it. Without call support, `phoenix_start_dm_call` fails with an error and rings nobody.
+
+### 2. Start the Bridge With a Call Policy
+
+| Variable | Default | Meaning |
+| :--- | :--- | :--- |
+| `DISCORD_MCP_CALL_ACCOUNT` | none | User ID of the only account that may call. It must be the account in front. |
+| `DISCORD_MCP_CALL_RECIPIENTS` | none | Comma-separated user IDs that may be called. |
+| `DISCORD_MCP_CALL_COOLDOWN_SECONDS` | `60` | Pause between calls (0 to 3600). |
+| `DISCORD_MCP_CALL_MAX_SECONDS` | `600` | Longest connected call before the bridge hangs up (1 to 3600). |
+| `DISCORD_MCP_CALL_AUDIO_DIR` | `call-audio` in the config folder | The only folder `media_play_to_call` reads files from. |
+| `DISCORD_MCP_CALL_SINK` | `discord_mcp_mic` | Sink whose monitor Discord uses as its microphone. |
+| `DISCORD_MCP_CALL_SPEECH_COMMAND` | none | Program that reads text on stdin and writes a WAV to the path in its first argument. `text` needs it, here and in `phoenix_start_dm_call`. |
+
+A value the bridge cannot read turns calls off and prints the reason.
+
+### 3. Call
+
+1. `phoenix_start_dm_call` with `recipient_id`, `confirm: true`, and optionally `ring_timeout_seconds` (5 to 60, default 30). The answer holds the `channel_id`.
+2. `phoenix_dm_call_status` until `state` is `connected`. A call ends as `ended`, `declined`, `no_answer`, or `failed`, with a `reason`. `duration_seconds` counts from the moment the person joined.
+3. `media_play_to_call` with a `file` or `text`. `file` is a name inside the call audio folder or a full path to it. In Discord, pick the virtual microphone as the input device first.
+4. `phoenix_end_dm_call`.
+
+To only leave a message, give `phoenix_start_dm_call` a `text` or `file`, and `hang_up_after: true`. The bridge prepares the audio before it rings, so nobody is called when that fails, and plays it as soon as the person is there. Without `hang_up_after` the call stays open.
+
+The bridge hangs up by itself when nobody answers in time, the recipient leaves, the maximum duration passes, Discord or its plugin stops answering for 20 seconds, or the bridge stops normally. Hanging up answers within 5 seconds: `reason` says so when Discord has not confirmed by then that the account left, and no other call starts until it did. Read [the limits](security.md#dm-calls) before you use it.
+
+### 4. Simple Local TTS Example (Piper)
+
+To use `text` with a lightweight local TTS like [Piper](https://github.com/OHF-Voice/piper1-gpl), point `DISCORD_MCP_CALL_SPEECH_COMMAND` to a small wrapper script:
+
+```bash
+#!/bin/sh
+piper --model /path/to/voice.onnx --output_file "$1"
+```
+
+Create the virtual microphone (`media_virtual_mic` with `create`), select it as Discord's input device, and turn off Discord noise suppression so synthetic voices are not clipped.
 
 ## Plugin Features
 

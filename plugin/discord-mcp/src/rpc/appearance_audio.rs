@@ -130,6 +130,25 @@ pub(super) async fn dispatch(
             Err(e) => serde_json::json!({ "ok": false, "error": e }),
          }
       },
+      // Checks the account here too: it can change between the bridge's own
+      // check and this call.
+      #[cfg(feature = "dm-calls")]
+      "START_CALL" => {
+         let id = |key: &str| {
+            let body = item.get("body")?;
+            body.get(key)?.as_str()?.parse::<u64>().ok()
+         };
+         let (Some(channel), Some(account)) = (id("channel_id"), id("account_id")) else {
+            return Some(serde_json::json!({ "ok": false, "error": "channel_id and account_id are required" }));
+         };
+         if host::current_user() != Some(account) {
+            return Some(serde_json::json!({ "ok": false, "error": "another account is in front" }));
+         }
+         match discord_write::start_call(channel).await {
+            Ok(()) => serde_json::json!({ "ok": true }),
+            Err(e) => serde_json::json!({ "ok": false, "error": e }),
+         }
+      },
       "SHARE_SOURCES" => match discord::share_sources().await {
          Ok(sources) => {
             let map_list = |list: Vec<discord::ShareSource>| -> Vec<serde_json::Value> {

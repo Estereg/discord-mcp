@@ -35,7 +35,7 @@ It works automatically on both official [`sunbird-tools/sunbird`](https://github
   <tbody>
     <tr>
       <td valign="top">
-        • Expose <strong>299 Discord Phoenix &amp; Sunbird tools</strong> over <strong>stdio</strong> (JSON-RPC 2.0) or authenticated <strong>Streamable HTTP + SSE</strong>.<br><br>
+        • Expose <strong>303 Discord Phoenix &amp; Sunbird tools</strong> over <strong>stdio</strong> (JSON-RPC 2.0) or authenticated <strong>Streamable HTTP + SSE</strong>.<br><br>
         • Filter the catalog with <code>--toolset core</code> (18 daily tools) and <code>--compact-schemas</code> to keep LLM context lean.<br><br>
         • Access messages, threads, guilds, moderation, AutoMod, webhooks, polls, user relationships, notes, saved messages, SQLite cache, 60 live Gateway events, and 63 native Sunbird UI/audio/screen-share hooks.<br><br>
         • Protect write operations with MCP annotations and mandatory <code>confirm: true</code> guards on destructive tools.
@@ -173,7 +173,7 @@ args = ["mcp", "--toolset", "core"]
 | [Discord Phoenix & Sunbird Guide](docs/sunbird-and-plugin.md) | Plugin setup, Official Sunbird vs `Estereg/sunbird` fork comparison, UI features, and troubleshooting. |
 | [AI Provider Compatibility](docs/provider-compatibility.md) | Exact CLI flags, desktop launchers, execution modes, and custom executable templates. |
 | [Security Model](docs/security.md) | Credential isolation, loopback auth, route/SSRF/SQL allowlists, subprocess isolation, and policy notice. |
-| [Coverage Matrix](docs/coverage-matrix.md) | Complete 299-tool Phoenix + Sunbird catalog inventory, MCP protocol compliance, and verification scope. |
+| [Coverage Matrix](docs/coverage-matrix.md) | Complete 303-tool Phoenix + Sunbird catalog inventory, MCP protocol compliance, and verification scope. |
 | [Agent Skill](skills/discord-mcp/SKILL.md) | Compact command and MCP reference tailored for AI coding agents. |
 
 ---
@@ -194,6 +194,7 @@ args = ["mcp", "--toolset", "core"]
 - **Zero token extraction:** Never reads Discord desktop storage, browser cookies, or exports user tokens.
 - **Loopback-only IPC:** `bridge` and `mcp-http` bind strictly to `127.0.0.1`, enforce constant-time Bearer authentication (`subtle`), and validate `Origin` and `Host` headers.
 - **Defense in depth:** Strict route, SSRF (including IPv4-mapped IPv6 and embedded credentials), and read-only SQL allowlists, secret-stripped child processes, and `confirm: true` on destructive tools.
+- **DM calls off by default:** Only the account and recipients you list can be used. See [DM Calls](docs/sunbird-and-plugin.md#dm-calls).
 
 `discord-mcp` is an unofficial client bridge for Discord Phoenix. Automating regular user accounts may violate [Discord's policy on automated user accounts](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots). Use only where permitted. See [docs/security.md](docs/security.md) for the full threat model.
 
@@ -204,7 +205,7 @@ args = ["mcp", "--toolset", "core"]
 Contributions, bug reports, and platform test reports are welcome, especially on **Windows 10 / 11** and **macOS**.
 
 ```bash
-# Run formatting, clippy (-D warnings), unit + CLI tests, release build, and 299-tool contract checks
+# Run formatting, clippy (-D warnings), unit + CLI tests, release build, and 303-tool contract checks
 ./scripts/test-all.sh
 ```
 

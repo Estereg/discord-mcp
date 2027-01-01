@@ -16,7 +16,7 @@
 
   <!-- Header -->
   <text x="36" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#F0F6FC">discord-mcp: Pure-Rust Host &amp; Sunbird WASM Bridge</text>
-  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#8B949E">Built exclusively for Discord Phoenix + Sunbird · 299 MCP tools · Loopback-only IPC · Zero token extraction</text>
+  <text x="36" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" fill="#8B949E">Built exclusively for Discord Phoenix + Sunbird · 303 MCP tools · Loopback-only IPC · Zero token extraction</text>
 
   <!-- Badge -->
   <rect x="876" y="26" width="168" height="30" rx="15" fill="#161B22" stroke="#F0883E" stroke-width="1.2"/>
@@ -51,7 +51,7 @@
 
   <rect x="372" y="168" width="300" height="58" rx="8" fill="#0D1117" stroke="#21262D"/>
   <text x="386" y="190" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">MCP Server &amp; Toolset Filter</text>
-  <text x="386" y="209" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8B949E">299 tools · --toolset core (18) · confirm guards</text>
+  <text x="386" y="209" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#8B949E">303 tools · --toolset core (18) · confirm guards</text>
 
   <rect x="372" y="236" width="300" height="58" rx="8" fill="#0D1117" stroke="#21262D"/>
   <text x="386" y="258" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#E6EDF3">Authenticated Loopback Bridge</text>

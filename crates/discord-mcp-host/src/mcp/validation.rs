@@ -61,6 +61,10 @@ pub(super) fn validate_tool_arguments(name: &str, args: &Value) -> Result<(), St
     if name == "discord_delete" && args.get("confirm").and_then(Value::as_bool) != Some(true) {
         return Err("This destructive operation requires confirm=true".into());
     }
+    if name == "phoenix_start_dm_call" && args.get("confirm").and_then(Value::as_bool) != Some(true)
+    {
+        return Err("This rings a real person and requires confirm=true".into());
+    }
     if name == "discord_poll" {
         let options = object
             .get("options")

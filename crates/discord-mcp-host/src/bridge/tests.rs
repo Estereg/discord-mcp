@@ -1944,7 +1944,11 @@ async fn exercises_scan_guilds_hits_media_shims_pick_files_and_upload_errors() {
     };
     write_shim("spectacle", "#!/bin/sh\nexit 0\n");
     write_shim("ffmpeg", "#!/bin/sh\nexit 0\n");
-    write_shim("pactl", "#!/bin/sh\necho 42\n");
+    // PulseAudio holds sound back for two seconds without norewinds.
+    write_shim(
+        "pactl",
+        "#!/bin/sh\ncase \"$*\" in *norewinds=1*|*unload*) echo 42;; *) exit 1;; esac\n",
+    );
     write_shim(
         "kdialog",
         &format!(

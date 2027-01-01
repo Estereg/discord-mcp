@@ -18,6 +18,8 @@ SUNBIRD_REPO=/path/to/sunbird ./scripts/build-plugin.sh --install
 .\scripts\build-plugin.ps1 -SunbirdRepo C:\path\to\sunbird -Install
 ```
 
+The scripts turn on the `dm-calls` feature when that checkout has `start-call`. See [DM Calls](../../docs/sunbird-and-plugin.md#dm-calls).
+
 For the full Official vs Fork feature comparison, fork loader build instructions, and troubleshooting, see [docs/sunbird-and-plugin.md](../../docs/sunbird-and-plugin.md).
 
 ## Capabilities

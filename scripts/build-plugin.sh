@@ -70,6 +70,13 @@ rm -rf "$PLUGIN_WORKSPACE_DIR/src"
 mkdir -p "$PLUGIN_WORKSPACE_DIR/src"
 cp -f "$PLUGIN_DIR/Cargo.toml" "$PLUGIN_WORKSPACE_DIR/Cargo.toml"
 cp -a "$PLUGIN_DIR/src/." "$PLUGIN_WORKSPACE_DIR/src/"
+# A plugin only loads on a Sunbird that has every function it imports.
+if grep -q 'start-call:' "$SUNBIRD_REPO/wit/discord.wit"; then
+  sed 's/^default = \[\]$/default = ["dm-calls"]/' "$PLUGIN_DIR/Cargo.toml" > "$PLUGIN_WORKSPACE_DIR/Cargo.toml"
+  echo "DM calls: on, this Sunbird has start-call"
+else
+  echo "DM calls: off, this Sunbird has no start-call"
+fi
 
 if [ -f "$PLUGINS_CARGO_TOML" ] && ! grep -q '"discord-mcp"' "$PLUGINS_CARGO_TOML"; then
   RESTORE_DIR="$(mktemp -d)"

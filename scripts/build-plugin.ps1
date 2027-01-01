@@ -40,6 +40,15 @@ if (Test-Path $workspaceSrcDir) {
 New-Item -ItemType Directory -Force -Path $workspaceSrcDir | Out-Null
 Copy-Item -Force (Join-Path $pluginDir "Cargo.toml") (Join-Path $workspacePluginDir "Cargo.toml")
 Copy-Item -Recurse -Force (Join-Path $pluginDir "src\*") $workspaceSrcDir
+# A plugin only loads on a Sunbird that has every function it imports.
+if (Select-String -Quiet -SimpleMatch "start-call:" (Join-Path $SunbirdRepo "wit\discord.wit")) {
+    $manifest = Join-Path $workspacePluginDir "Cargo.toml"
+    $manifestText = (Get-Content -Raw -Encoding UTF8 $manifest) -replace '(?m)^default = \[\]', 'default = ["dm-calls"]'
+    [System.IO.File]::WriteAllText($manifest, $manifestText, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "DM calls: on, this Sunbird has start-call"
+} else {
+    Write-Host "DM calls: off, this Sunbird has no start-call"
+}
 
 Write-Host "Building discord-mcp WASM component..."
 Push-Location $SunbirdRepo

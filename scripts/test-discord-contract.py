@@ -60,7 +60,7 @@ def request(method, params=None):
     return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
 
 
-def initialize(transport, expected_tools=299):
+def initialize(transport, expected_tools=303):
     result = transport(
         request(
             "initialize",
@@ -91,7 +91,7 @@ def initialize(transport, expected_tools=299):
     assert len(tools) == expected_tools, f"expected {expected_tools} tools, got {len(tools)}"
     for tool in tools:
         assert "annotations" in tool
-    if expected_tools == 299:
+    if expected_tools == 303:
         assert {
             "discord_health",
             "discord_me",
@@ -119,6 +119,10 @@ def initialize(transport, expected_tools=299):
             "phoenix_vote_poll",
             "phoenix_modify_guild",
             "media_screenshot",
+            "media_play_to_call",
+            "phoenix_start_dm_call",
+            "phoenix_dm_call_status",
+            "phoenix_end_dm_call",
         } <= names
     return len(tools)
 
@@ -154,7 +158,7 @@ def verify_stdio(binary, env):
                 process.stdin.flush()
                 return json.loads(process.stdout.readline())
 
-            count = initialize(stdio, expected_tools=299)
+            count = initialize(stdio, expected_tools=303)
             assert call(stdio, "discord_health", {}) == {"ok": True, "pluginConnected": True}
             assert call(stdio, "phoenix_list_thread_members", {
                 "thread_id": IDENTIFIER, "limit": 3
@@ -229,7 +233,7 @@ def verify_http(binary, env):
                         headers["MCP-Protocol-Version"] = "2025-11-25"
                     return json.load(response)
 
-            count = initialize(http, expected_tools=299)
+            count = initialize(http, expected_tools=303)
             assert call(http, "phoenix_list_poll_answer_voters", {
                 "channel_id": IDENTIFIER, "message_id": IDENTIFIER, "answer_id": 2, "limit": 5
             }) == {"status": 200, "data": {"users": []}}
@@ -261,8 +265,8 @@ def main():
             stdio_count = verify_stdio(binary, env)
             http_count = verify_http(binary, env)
             core_count = verify_core_toolset(binary, env)
-            assert stdio_count == 299
-            assert http_count == 299
+            assert stdio_count == 303
+            assert http_count == 303
             for args in (["--version"], ["--help"], ["cli", "help"], ["doctor"]):
                 res = subprocess.run(
                     [binary, *args], capture_output=True, text=True, check=True, env=env

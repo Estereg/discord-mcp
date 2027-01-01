@@ -8,6 +8,7 @@ mod mcp_http;
 mod phoenix_client;
 mod platform;
 mod resource_subscriptions;
+mod speech;
 
 use std::env;
 use std::process::ExitCode;

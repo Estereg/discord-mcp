@@ -1,4 +1,5 @@
 mod ai;
+mod calls;
 mod discord_proxy;
 mod media;
 mod security;
@@ -6,7 +7,6 @@ mod state;
 mod transport;
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
 use axum::middleware;
@@ -26,6 +26,7 @@ use ai::{
     get_ai_tasks, get_mcp_tools, post_ai_run, post_ai_task, post_ai_task_result, put_ai_chat,
     put_ai_config,
 };
+use calls::{call_status, end_call, play_to_call, start_call};
 use discord_proxy::{discord_fallback, post_scan_guilds};
 use media::{
     audio_devices_handler, audio_record_handler, pick_files_handler, screenshot_handler,
@@ -90,16 +91,12 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
             capabilities: crate::platform::SunbirdRuntimeCapabilities::official(),
         });
     let inner = state.inner.lock().await;
-    let plugin_connected = inner
-        .plugin_last_poll
-        .map(|t| t.elapsed() < Duration::from_secs(20))
-        .unwrap_or(false);
     Json(json!({
         "ok": true,
         "bridgeVersion": BRIDGE_VERSION,
         "runtime": "rust",
         "uptimeSeconds": state.started_at.elapsed().as_secs(),
-        "pluginConnected": plugin_connected,
+        "pluginConnected": inner.plugin_connected(),
         "sunbirdRuntime": sunbird_runtime,
         "queuedOutbox": inner.outbox.len(),
         "queuedRpc": inner.rpc_queue.len(),
@@ -172,6 +169,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/discord/message-note", post(post_message_note))
         .route("/discord/message-note/{mid}", delete(delete_message_note))
         .route("/discord/client/{action}", post(post_phoenix_client_action))
+        .route("/discord/calls", post(start_call))
+        .route(
+            "/discord/calls/{channel}",
+            get(call_status).delete(end_call),
+        )
         .route("/discord/{*rest}", any(discord_fallback))
         .route("/audio/devices", get(audio_devices_handler))
         .route("/audio/record", post(audio_record_handler))
@@ -180,6 +182,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(virtual_mic_status).delete(virtual_mic_stop),
         )
         .route("/audio/virtual-mic/create", post(virtual_mic_create))
+        .route("/audio/play-to-call", post(play_to_call))
         .route("/video/devices", get(video_devices_handler))
         .route("/video/screenshot", post(screenshot_handler))
         .route("/files/pick", post(pick_files_handler))
@@ -215,6 +218,7 @@ async fn serve_bridge(shutdown: oneshot::Receiver<()>) -> Result<(), Box<dyn std
     let digests_path = config_dir().join("channel_digests.json");
     let chats_path = config_dir().join("ai_chats.json");
     let state = AppState::new_with_persistence(token, Some(digests_path), Some(chats_path));
+    state.inner.lock().await.call_policy = calls::CallPolicy::from_env();
     let app = build_router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind((HOST, port)).await?;
     println!("discord-mcp bridge v{BRIDGE_VERSION} (Rust) listening on http://{HOST}:{port}");
@@ -222,6 +226,7 @@ async fn serve_bridge(shutdown: oneshot::Receiver<()>) -> Result<(), Box<dyn std
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = shutdown.await;
+            calls::hang_up_for_shutdown(&shutdown_state).await;
             shutdown_state.trigger_shutdown().await;
         })
         .await

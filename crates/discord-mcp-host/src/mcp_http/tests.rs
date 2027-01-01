@@ -195,7 +195,7 @@ async fn http_enforces_origin_protocol_version_parse_errors_and_notifications() 
         .await
         .unwrap();
     let val: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(val["result"]["tools"].as_array().unwrap().len(), 299);
+    assert_eq!(val["result"]["tools"].as_array().unwrap().len(), 303);
 }
 
 #[tokio::test]

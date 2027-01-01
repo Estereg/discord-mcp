@@ -21,7 +21,7 @@ Thank you for your interest in contributing. `discord-mcp` started as a personal
 Before opening a pull request, run the full validation suite:
 
 ```bash
-# Format, clippy (-D warnings), unit + CLI integration tests, release build, and 299-tool contract checks
+# Format, clippy (-D warnings), unit + CLI integration tests, release build, and 303-tool contract checks
 ./scripts/test-all.sh
 ```
 

@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use crate::platform::{shared_local_http_client, MAX_HTTP_RESPONSE_BYTES};
 
 use super::protocol::paginate_tools;
+use super::toolsets::tool_matches_toolset;
 use super::validation::phoenix_message_payload;
 use super::*;
 
@@ -51,7 +52,7 @@ fn phoenix_uses_discord_message_fields_and_reports_upstream_errors() {
 #[test]
 fn exposes_all_mcp_tools() {
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 299);
+    assert_eq!(tools.len(), 303);
     let unique: std::collections::HashSet<_> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
@@ -254,9 +255,9 @@ fn uri_is_safe_for_test(uri: &str) -> bool {
 }
 
 #[test]
-fn phoenix_tool_catalog_exposes_299_annotated_tools() {
+fn phoenix_tool_catalog_exposes_303_annotated_tools() {
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 299);
+    assert_eq!(tools.len(), 303);
     assert!(tools.iter().any(|t| t["name"] == "discord_health"));
     assert!(tools.iter().any(|t| t["name"] == "media_screenshot"));
     assert!(tools.iter().any(|t| t["name"] == "phoenix_host_info"));
@@ -265,6 +266,93 @@ fn phoenix_tool_catalog_exposes_299_annotated_tools() {
     for tool in tools {
         assert!(tool["annotations"]["readOnlyHint"].is_boolean());
         assert!(tool["annotations"]["destructiveHint"].is_boolean());
+    }
+}
+
+#[test]
+fn call_tools_reach_only_their_own_bridge_routes() {
+    let id = "123456789012345678";
+    let start = json!({
+        "recipient_id": id, "confirm": true, "ring_timeout_seconds": 10,
+        "text": "hello", "hang_up_after": true,
+    });
+    for (name, args, method, path, body) in [
+        (
+            "phoenix_start_dm_call",
+            start.clone(),
+            Method::POST,
+            "/discord/calls".to_owned(),
+            Some(start),
+        ),
+        (
+            "phoenix_dm_call_status",
+            json!({"channel_id": id}),
+            Method::GET,
+            format!("/discord/calls/{id}"),
+            None,
+        ),
+        (
+            "phoenix_end_dm_call",
+            json!({"channel_id": id}),
+            Method::DELETE,
+            format!("/discord/calls/{id}"),
+            None,
+        ),
+        (
+            "media_play_to_call",
+            json!({"text": "hello"}),
+            Method::POST,
+            "/audio/play-to-call".to_owned(),
+            Some(json!({"text": "hello"})),
+        ),
+    ] {
+        assert_eq!(validate_tool_arguments(name, &args), Ok(()), "{name}");
+        let (got_method, got_path, got_body, _) = bridge_tool_request(name, &args).unwrap();
+        assert_eq!((got_method, got_path, got_body), (method, path, body));
+    }
+}
+
+#[test]
+fn call_tools_refuse_bad_arguments_before_the_bridge() {
+    let id = "123456789012345678";
+    for args in [
+        json!({"recipient_id": id}),
+        json!({"recipient_id": id, "confirm": false}),
+        json!({"recipient_id": id, "confirm": "true"}),
+        json!({"confirm": true}),
+    ] {
+        assert!(
+            validate_tool_arguments("phoenix_start_dm_call", &args).is_err(),
+            "{args}"
+        );
+    }
+    let bad = json!({"recipient_id": "../rpc", "confirm": true});
+    assert!(bridge_tool_request("phoenix_start_dm_call", &bad).is_err());
+    for name in ["phoenix_dm_call_status", "phoenix_end_dm_call"] {
+        assert!(validate_tool_arguments(name, &json!({})).is_err());
+        assert!(bridge_tool_request(name, &json!({"channel_id": "../rpc"})).is_err());
+    }
+}
+
+#[test]
+fn call_tools_say_what_they_change_and_follow_their_toolsets() {
+    for (name, read_only, destructive, toolset) in [
+        ("phoenix_start_dm_call", false, true, "voice"),
+        ("phoenix_dm_call_status", true, false, "voice"),
+        ("phoenix_end_dm_call", false, false, "voice"),
+        ("media_play_to_call", false, false, "media"),
+    ] {
+        let tool = tool_definitions()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is missing"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], read_only, "{name}");
+        assert_eq!(
+            tool["annotations"]["destructiveHint"], destructive,
+            "{name}"
+        );
+        assert!(tool_matches_toolset(name, toolset), "{name}");
+        assert!(!tool_matches_toolset(name, "core"), "{name}");
     }
 }
 
@@ -381,7 +469,7 @@ async fn exercises_all_phoenix_tools_resources_prompts_and_pagination_via_mcp() 
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":cursor}}),
     )
     .await;
-    assert_eq!(p2["result"]["tools"].as_array().unwrap().len(), 99);
+    assert_eq!(p2["result"]["tools"].as_array().unwrap().len(), 103);
     assert!(p2["result"].get("nextCursor").is_none());
     let p_oor = handle_mcp_request(
         json!({"jsonrpc":"2.0","id":21,"method":"tools/list","params":{"cursor":"99999"}}),
@@ -560,6 +648,13 @@ async fn exercises_all_phoenix_tools_resources_prompts_and_pagination_via_mcp() 
         ("media_virtual_mic", json!({"action": "status"})),
         ("media_virtual_mic", json!({"action": "stop"})),
         ("media_record_audio", json!({"seconds": 2})),
+        (
+            "phoenix_start_dm_call",
+            json!({"recipient_id": uid, "confirm": true}),
+        ),
+        ("phoenix_dm_call_status", json!({"channel_id": cid})),
+        ("phoenix_end_dm_call", json!({"channel_id": cid})),
+        ("media_play_to_call", json!({"file": "hello.wav"})),
         ("media_screenshot", json!({"mode": "fullscreen"})),
         ("media_screenshot", json!({})),
         ("media_video_devices", json!({})),
@@ -685,6 +780,7 @@ async fn exercises_all_phoenix_tools_resources_prompts_and_pagination_via_mcp() 
             json!({"guild_id": gid, "user_id": uid, "role_id": rid, "action": "bad"}),
         ),
         ("media_virtual_mic", json!({"action": "bad"})),
+        ("phoenix_start_dm_call", json!({"recipient_id": uid})),
         ("media_screenshot", json!({"mode": "bad"})),
         ("media_screenshot", json!({"mode": 123})),
         ("discord_ai_tasks", json!({"status": "bogus"})),
@@ -724,7 +820,7 @@ async fn covers_stdio_loop_and_response_helpers() {
 
     let listed =
         handle_mcp_request(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 299);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 303);
 
     let bad_cursor_type = handle_mcp_request(
         json!({"jsonrpc": "2.0", "id": 16, "method": "tools/list", "params": {"cursor": 123}}),
